@@ -15,6 +15,7 @@ let viewTeacherMarker = null;
 
 // On Page Load
 document.addEventListener('DOMContentLoaded', async () => {
+  await Auth.loadConfig();
   // 1. Verify admin session
   const admin = await Auth.checkSession('admin');
   if (admin) {
@@ -37,6 +38,7 @@ function switchTab(tabId, element) {
   const titleMap = {
     'dashboard': 'Admin Dashboard',
     'teachers': 'Manage Faculty / Teachers',
+    'sessions': 'Teacher Sessions & Lecture Bookings',
     'settings': 'Center Geofencing Settings',
     'attendance': 'Detailed Attendance Register',
     'security': 'Spoof & Security Logs'
@@ -52,6 +54,8 @@ function switchTab(tabId, element) {
     loadDashboard();
   } else if (tabId === 'teachers') {
     fetchTeachers();
+  } else if (tabId === 'sessions') {
+    fetchAdminSessions();
   } else if (tabId === 'attendance') {
     fetchAttendanceLogs();
   } else if (tabId === 'security') {
@@ -86,9 +90,9 @@ async function loadDashboard() {
       // Set metrics
       document.getElementById('statPresentToday').innerText = data.stats.presentToday;
       document.getElementById('statSessionsToday').innerText = data.stats.sessionsToday;
-      document.getElementById('statEarningsToday').innerText = `₱${Number(data.stats.earningsToday).toFixed(2)}`;
-      document.getElementById('statEarningsMonth').innerText = `₱${Number(data.stats.earningsMonth).toFixed(2)}`;
-      document.getElementById('statEarningsYear').innerText = `₱${Number(data.stats.earningsYear).toFixed(2)}`;
+      document.getElementById('statEarningsToday').innerText = Auth.formatCurrency(data.stats.earningsToday);
+      document.getElementById('statEarningsMonth').innerText = Auth.formatCurrency(data.stats.earningsMonth);
+      document.getElementById('statEarningsYear').innerText = Auth.formatCurrency(data.stats.earningsYear);
 
       // Render Charts
       renderTopTeachersChart(data.charts.topTeachers);
@@ -238,8 +242,11 @@ async function fetchTeachers() {
     if (data.success) {
       cachedTeachers = data.teachers;
       
-      // Populate teacher filter dropdown in attendance tab
+      // Populate teacher filter dropdowns
       const filterSelect = document.getElementById('filterTeacher');
+      const sessionFilterSelect = document.getElementById('filterSessionTeacher');
+      const sessionModalSelect = document.getElementById('sessionTeacherSelect');
+
       if (filterSelect) {
         filterSelect.innerHTML = '<option value="">All Teachers</option>';
         data.teachers.forEach(t => {
@@ -250,29 +257,57 @@ async function fetchTeachers() {
         });
       }
 
+      if (sessionFilterSelect) {
+        sessionFilterSelect.innerHTML = '<option value="">All Teachers</option>';
+        data.teachers.forEach(t => {
+          const opt = document.createElement('option');
+          opt.value = t.id;
+          opt.innerText = t.name;
+          sessionFilterSelect.appendChild(opt);
+        });
+      }
+
+      if (sessionModalSelect) {
+        sessionModalSelect.innerHTML = '<option value="">-- Choose Teacher --</option>';
+        data.teachers.forEach(t => {
+          const opt = document.createElement('option');
+          opt.value = t.id;
+          opt.innerText = `${t.name} (${t.username})`;
+          sessionModalSelect.appendChild(opt);
+        });
+      }
+
       const tbody = document.getElementById('teachersTableBody');
       tbody.innerHTML = '';
       
       data.teachers.forEach(teacher => {
         const tr = document.createElement('tr');
+        const isMonthly = teacher.payment_type === 'monthly';
+        const rateDisplay = isMonthly ? '—' : Auth.formatCurrency(teacher.rate_per_session);
+        const unpaidDisplay = isMonthly ? '—' : Auth.formatCurrency(teacher.unpaid_earnings);
+        const paidDisplay = isMonthly ? '—' : Auth.formatCurrency(teacher.paid_earnings);
+        const settleBtn = isMonthly
+          ? ''
+          : (teacher.unpaid_earnings > 0
+            ? `<button class="action-btn pay" onclick="settleTeacherPayments('${teacher.id}')" title="Settle Unpaid Payouts">💰 Settle</button>`
+            : `<button class="action-btn pay" style="opacity:0.4; cursor:default;" disabled title="All Settled">✅ Settled</button>`);
+
         tr.innerHTML = `
           <td><strong>${teacher.name}</strong></td>
           <td><code>${teacher.username}</code></td>
           <td>${teacher.phone || '-'}</td>
-          <td>₱${Number(teacher.rate_per_session).toFixed(2)}</td>
-          <td><span class="badge badge-info">${teacher.payment_type === 'session' ? 'Per Session' : 'Monthly'}</span></td>
-          <td style="color: var(--color-danger); font-weight:600;">₱${Number(teacher.unpaid_earnings).toFixed(2)}</td>
-          <td style="color: var(--color-success); font-weight:600;">₱${Number(teacher.paid_earnings).toFixed(2)}</td>
+          <td>${rateDisplay}</td>
+          <td><span class="badge badge-info">${Auth.formatPaymentType(teacher.payment_type)}</span></td>
+          <td style="color: var(--color-danger); font-weight:600;">${unpaidDisplay}</td>
+          <td style="color: var(--color-success); font-weight:600;">${paidDisplay}</td>
           <td>${teacher.total_sessions || 0}</td>
           <td>
             <div class="action-buttons">
-              <button class="action-btn edit" onclick="openTeacherModal('${teacher.id}')" title="Edit Teacher">✏️</button>
-              <button class="action-btn edit" style="background:#8b5cf6;" onclick="openAdjustmentsModal('${teacher.id}', '${teacher.name.replace(/'/g, "\\'")}')" title="Financial Ledger (Advances & Bonuses)">💵 Ledger</button>
-              <button class="action-btn delete" onclick="deleteTeacher('${teacher.id}')" title="Delete Teacher">🗑️</button>
-              ${teacher.unpaid_earnings > 0 ? 
-                `<button class="action-btn pay" onclick="settleTeacherPayments('${teacher.id}')" title="Settle Unpaid Payouts">💰 Settle</button>` : 
-                `<button class="action-btn pay" style="opacity:0.3; cursor:default;" disabled title="All Settled">✅</button>`
-              }
+              <button class="action-btn edit" style="background:#10b981; color:#fff;" onclick="viewTeacherSessions('${teacher.id}')" title="View Teacher's Sessions">📚 Sessions</button>
+              <button class="action-btn edit" onclick="openTeacherModal('${teacher.id}')" title="Edit Teacher">✏️ Edit</button>
+              <button class="action-btn edit" style="background:#8b5cf6; color:#fff;" onclick="openAdjustmentsModal('${teacher.id}', '${teacher.name.replace(/'/g, "\\'")}')" title="Financial Ledger (Advances & Bonuses)">💵 Ledger</button>
+              <button class="action-btn delete" onclick="deleteTeacher('${teacher.id}')" title="Delete Teacher">🗑️ Delete</button>
+              ${settleBtn}
             </div>
           </td>
         `;
@@ -281,6 +316,22 @@ async function fetchTeachers() {
     }
   } catch (error) {
     console.error('Fetch teachers error:', error);
+  }
+}
+
+function toggleRateFieldByPaymentType() {
+  const paymentSelect = document.getElementById('tPayment');
+  const rateGroup = document.getElementById('tRateGroup');
+  const rateInput = document.getElementById('tRate');
+  if (!paymentSelect || !rateGroup || !rateInput) return;
+
+  if (paymentSelect.value === 'monthly') {
+    rateGroup.style.display = 'none';
+    rateInput.required = false;
+    rateInput.value = '0';
+  } else {
+    rateGroup.style.display = 'block';
+    rateInput.required = true;
   }
 }
 
@@ -307,7 +358,8 @@ function openTeacherModal(id = null) {
           document.getElementById('tUsername').disabled = true; // Username is immutable
           document.getElementById('tPhone').value = teacher.phone;
           document.getElementById('tRate').value = teacher.rate_per_session;
-          document.getElementById('tPayment').value = teacher.payment_type;
+          document.getElementById('tPayment').value = teacher.payment_type || 'session';
+          toggleRateFieldByPaymentType();
         }
       });
   } else {
@@ -317,6 +369,8 @@ function openTeacherModal(id = null) {
     document.getElementById('tPasswordGroup').style.display = 'block';
     document.getElementById('tPassword').required = true;
     document.getElementById('tEditPasswordGroup').style.display = 'none';
+    document.getElementById('tPayment').value = 'session';
+    toggleRateFieldByPaymentType();
   }
 
   modal.classList.add('active');
@@ -332,11 +386,12 @@ async function handleTeacherSubmit(e) {
   const url = id ? `/api/admin/teachers/${id}` : '/api/admin/teachers';
   const method = id ? 'PUT' : 'POST';
 
+  const paymentType = document.getElementById('tPayment').value;
   const bodyData = {
     name: document.getElementById('tName').value,
     phone: document.getElementById('tPhone').value,
-    rate_per_session: Number(document.getElementById('tRate').value),
-    payment_type: document.getElementById('tPayment').value
+    rate_per_session: paymentType === 'monthly' ? 0 : Number(document.getElementById('tRate').value),
+    payment_type: paymentType
   };
 
   if (id) {
@@ -422,13 +477,13 @@ async function openAdjustmentsModal(teacherId, name) {
   
   const teacher = cachedTeachers.find(t => t.id === teacherId);
   if (teacher) {
-    document.getElementById('ledgerStatToday').innerText = `₱${Number(teacher.earnings_today).toFixed(2)}`;
-    document.getElementById('ledgerStatMonth').innerText = `₱${Number(teacher.earnings_month).toFixed(2)}`;
-    document.getElementById('ledgerStatYear').innerText = `₱${Number(teacher.earnings_year).toFixed(2)}`;
+    document.getElementById('ledgerStatToday').innerText = Auth.formatCurrency(teacher.earnings_today);
+    document.getElementById('ledgerStatMonth').innerText = Auth.formatCurrency(teacher.earnings_month);
+    document.getElementById('ledgerStatYear').innerText = Auth.formatCurrency(teacher.earnings_year);
   } else {
-    document.getElementById('ledgerStatToday').innerText = '₱0.00';
-    document.getElementById('ledgerStatMonth').innerText = '₱0.00';
-    document.getElementById('ledgerStatYear').innerText = '₱0.00';
+    document.getElementById('ledgerStatToday').innerText = Auth.formatCurrency(0);
+    document.getElementById('ledgerStatMonth').innerText = Auth.formatCurrency(0);
+    document.getElementById('ledgerStatYear').innerText = Auth.formatCurrency(0);
   }
   
   modal.classList.add('active');
@@ -461,8 +516,8 @@ async function fetchAdjustmentsList(teacherId) {
           : '<span class="badge badge-danger">Advance</span>';
           
         let amountText = adj.type === 'bonus' 
-          ? `<span style="color:var(--color-success); font-weight:600;">+₱${Math.abs(adj.amount).toFixed(2)}</span>`
-          : `<span style="color:var(--color-danger); font-weight:600;">-₱${Math.abs(adj.amount).toFixed(2)}</span>`;
+          ? `<span style="color:var(--color-success); font-weight:600;">+${Auth.formatCurrency(Math.abs(adj.amount))}</span>`
+          : `<span style="color:var(--color-danger); font-weight:600;">-${Auth.formatCurrency(Math.abs(adj.amount))}</span>`;
           
         let statusBadge = adj.payment_status === 'paid'
           ? `<span class="badge badge-success" title="Paid on ${adj.payment_date.slice(0, 10)}">Settled</span>`
@@ -850,6 +905,8 @@ async function fetchAttendanceLogs() {
 
       data.logs.forEach(log => {
         const tr = document.createElement('tr');
+        const isMonthly = log.payment_type === 'monthly';
+        const isUnapprovedFlagged = Boolean(log.is_fake_gps) && !log.flag_approved;
         
         let statusBadge = `<span class="badge badge-success">Present</span>`;
         if (log.status === 'completed') {
@@ -858,23 +915,39 @@ async function fetchAttendanceLogs() {
 
         let spoofBadge = `<span class="badge badge-success">No</span>`;
         if (log.is_fake_gps) {
-          spoofBadge = `<span class="badge badge-danger" style="cursor:pointer;" onclick="openLocationMap('${log.teacher_name.replace(/'/g, "\\'")}', ${log.check_in_lat}, ${log.check_in_lon}, ${cLat}, ${cLon}, ${cRad}, '${(log.fake_gps_details || 'Bypassed Geofence').replace(/'/g, "\\'")}')" title="Click to view on Map">⚠️ Flagged</span>`;
+          if (log.flag_approved) {
+            spoofBadge = `<span class="badge badge-warning" style="cursor:pointer;" onclick="openLocationMap('${log.teacher_name.replace(/'/g, "\\'")}', ${log.check_in_lat}, ${log.check_in_lon}, ${cLat}, ${cLon}, ${cRad}, '${(log.fake_gps_details || 'Approved Flag').replace(/'/g, "\\'")}')" title="Flag approved by admin (click for map)">✅ Approved</span>`;
+          } else {
+            spoofBadge = `<span class="badge badge-danger" style="cursor:pointer;" onclick="openLocationMap('${log.teacher_name.replace(/'/g, "\\'")}', ${log.check_in_lat}, ${log.check_in_lon}, ${cLat}, ${cLon}, ${cRad}, '${(log.fake_gps_details || 'Bypassed Geofence').replace(/'/g, "\\'")}')" title="Click to view on Map">⚠️ Flagged</span>`;
+          }
         }
 
-        let paymentBadge = `<span class="badge badge-danger">Unpaid</span>`;
+        let paymentBadge = isMonthly
+          ? `<span class="badge badge-info">Monthly</span>`
+          : `<span class="badge badge-danger">Unpaid</span>`;
         let payActionBtn = '';
-        
-        if (log.payment_status === 'paid') {
-          paymentBadge = `<span class="badge badge-success" title="Paid on ${log.payment_date.slice(0, 10)}">Paid</span>`;
-        } else if (log.status === 'completed' && log.earnings > 0) {
-          payActionBtn = `<button class="action-btn pay" onclick="markRecordAsPaid(${log.id})" title="Mark this record as paid">💵 Pay</button>`;
+        let approveActionBtn = '';
+
+        if (isUnapprovedFlagged) {
+          paymentBadge = `<span class="badge badge-warning">Held (Flagged)</span>`;
+          approveActionBtn = `<button class="action-btn pay" onclick="approveFlaggedRecord('${log.id}')" title="Approve flagged session to allow payout">✅ Approve</button>`;
+        } else if (!isMonthly) {
+          if (log.payment_status === 'paid') {
+            paymentBadge = `<span class="badge badge-success" title="Paid on ${log.payment_date ? log.payment_date.slice(0, 10) : ''}">Paid</span>`;
+          } else if (log.status === 'completed' && log.earnings > 0) {
+            payActionBtn = `<button class="action-btn pay" onclick="markRecordAsPaid('${log.id}')" title="Mark this record as paid">💵 Pay</button>`;
+          }
         }
 
         const typeIndicator = log.check_in_type === 'qr_code'
           ? ' <span style="font-size:0.75rem; color:#8b5cf6;" title="Checked in via QR Code fallback">🎫</span>'
           : '';
 
-        const mapActionBtn = `<button class="action-btn edit" style="background:#0284c7;" onclick="openLocationMap('${log.teacher_name.replace(/'/g, "\\'")}', ${log.check_in_lat}, ${log.check_in_lon}, ${cLat}, ${cLon}, ${cRad}, '${log.is_fake_gps ? (log.fake_gps_details || 'Bypassed Geofence').replace(/'/g, "\\'") : ''}')" title="View Check-In Map">🗺️ Map</button>`;
+        const mapActionBtn = `<button class="action-btn edit" style="background:#0284c7; color:#fff;" onclick="openLocationMap('${log.teacher_name.replace(/'/g, "\\'")}', ${log.check_in_lat}, ${log.check_in_lon}, ${cLat}, ${cLon}, ${cRad}, '${log.is_fake_gps ? (log.fake_gps_details || 'Bypassed Geofence').replace(/'/g, "\\'") : ''}')" title="View Check-In Map">🗺️ Map</button>`;
+
+        const earningsDisplay = isMonthly
+          ? '—'
+          : (isUnapprovedFlagged ? `<span style="color:var(--text-muted);" title="Flagged sessions earn 0 until approved">${Auth.formatCurrency(0)}</span>` : Auth.formatCurrency(log.earnings));
 
         tr.innerHTML = `
           <td><code>${log.date}</code></td>
@@ -882,12 +955,13 @@ async function fetchAttendanceLogs() {
           <td><code>${log.check_in_time}</code></td>
           <td><code>${log.check_out_time || '-'}</code></td>
           <td>${log.sessions_count || 0}</td>
-          <td>$${Number(log.earnings).toFixed(2)}</td>
+          <td>${earningsDisplay}</td>
           <td>${statusBadge}</td>
           <td>${spoofBadge}</td>
           <td>${paymentBadge}</td>
           <td class="no-print">
-            <div style="display:flex; gap:6px; align-items:center;">
+            <div class="action-buttons" style="display:flex; gap:6px; align-items:center;">
+              ${approveActionBtn}
               ${payActionBtn}
               ${mapActionBtn}
             </div>
@@ -911,6 +985,28 @@ function clearAttendanceFilters() {
   document.getElementById('filterEndDate').value = '';
   document.getElementById('filterPaymentStatus').value = '';
   fetchAttendanceLogs();
+}
+
+async function approveFlaggedRecord(id) {
+  if (!confirm('Approve this flagged session so it counts toward earnings and can be paid?')) return;
+
+  Auth.setLoading(true);
+  try {
+    const response = await fetch(`/api/admin/attendance/${id}/approve`, { method: 'POST' });
+    const data = await response.json();
+    Auth.setLoading(false);
+
+    if (data.success) {
+      Auth.showToast(data.message, 'success');
+      fetchAttendanceLogs();
+      fetchTeachers();
+    } else {
+      Auth.showToast(data.message || 'Error approving session.', 'error');
+    }
+  } catch (error) {
+    Auth.setLoading(false);
+    console.error('Approve flagged record error:', error);
+  }
 }
 
 async function markRecordAsPaid(id) {
@@ -1022,7 +1118,7 @@ function exportAttendanceToCSV() {
   }
 
   // Define CSV headers
-  const headers = ['Date', 'Teacher Name', 'Check-In', 'Check-Out', 'Sessions', 'Earnings ($)', 'Status', 'Spoofed GPS', 'Payment Status'];
+  const headers = ['Date', 'Teacher Name', 'Check-In', 'Check-Out', 'Sessions', `Earnings (${Auth.config.currencySymbol})`, 'Status', 'Spoofed GPS', 'Payment Status'];
   
   // Map data to rows
   const rows = lastFetchedAttendanceLogs.map(log => [
@@ -1060,9 +1156,10 @@ async function printTeacherInvoice() {
 
   try {
     Auth.setLoading(true);
-    const [adjRes, attRes] = await Promise.all([
+    const [adjRes, attRes, slotRes] = await Promise.all([
       fetch(`/api/admin/teachers/${teacherId}/adjustments`).then(r => r.json()),
-      fetch(`/api/admin/attendance?teacher_id=${teacherId}`).then(r => r.json())
+      fetch(`/api/admin/attendance?teacher_id=${teacherId}`).then(r => r.json()),
+      fetch(`/api/admin/time-slots?teacher_id=${teacherId}`).then(r => r.json())
     ]);
     Auth.setLoading(false);
 
@@ -1071,37 +1168,64 @@ async function printTeacherInvoice() {
       return;
     }
 
-    const adjustments = adjRes.adjustments;
-    const attendanceLogs = attRes.logs;
+    const adjustments = adjRes.adjustments || [];
+    const attendanceLogs = attRes.logs || [];
+    const timeSlots = (slotRes && slotRes.slots) ? slotRes.slots : [];
 
     const printWindow = window.open('', '_blank');
     
     let ledgerRowsHtml = '';
     let totalUnpaid = 0;
     let totalPaid = 0;
+    const isMonthly = teacher.payment_type === 'monthly';
     
     // Process attendance logs
     attendanceLogs.forEach(log => {
       const isPaid = log.payment_status === 'paid';
-      const amt = Number(log.earnings);
-      if (isPaid) totalPaid += amt;
-      else totalUnpaid += amt;
+      const isUnapprovedFlagged = Boolean(log.is_fake_gps) && !log.flag_approved;
+      const amt = (isMonthly || isUnapprovedFlagged) ? 0 : Number(log.earnings);
+      if (!isUnapprovedFlagged && !isMonthly) {
+        if (isPaid) totalPaid += amt;
+        else totalUnpaid += amt;
+      }
       
       ledgerRowsHtml += `
         <tr>
           <td>${log.date}</td>
-          <td>Lecture Check-in (${log.sessions_count || 0} sessions)</td>
-          <td style="color:${isPaid ? '#059669' : '#d97706'}">${isPaid ? 'Settled' : 'Unpaid'}</td>
-          <td>+$${amt.toFixed(2)}</td>
+          <td>Lecture Check-in (${log.sessions_count || 0} sessions)${isUnapprovedFlagged ? ' [Flagged - Held]' : ''}</td>
+          <td style="color:${isUnapprovedFlagged ? '#dc2626' : (isPaid ? '#059669' : '#d97706')}">${isUnapprovedFlagged ? 'Flagged' : (isMonthly ? 'Monthly' : (isPaid ? 'Settled' : 'Unpaid'))}</td>
+          <td>+${Auth.formatCurrency(amt)}</td>
         </tr>
       `;
     });
 
-    // Process adjustments
+    // Process manual time slot sessions
+    timeSlots.forEach(slot => {
+      const isPaid = slot.payment_status === 'paid';
+      const amt = isMonthly ? 0 : Number(slot.price);
+      if (!isMonthly) {
+        if (isPaid) totalPaid += amt;
+        else totalUnpaid += amt;
+      }
+
+      const timeInfo = slot.end_time ? ` (${slot.start_time} - ${slot.end_time})` : ` (${slot.start_time})`;
+      const desc = slot.notes ? `Session${timeInfo}: ${slot.notes}` : `Session Booking${timeInfo}`;
+
+      ledgerRowsHtml += `
+        <tr>
+          <td>${slot.date}</td>
+          <td>${desc}</td>
+          <td style="color:${isPaid ? '#059669' : '#d97706'}">${isMonthly ? 'Monthly' : (isPaid ? 'Settled' : 'Unpaid')}</td>
+          <td>+${Auth.formatCurrency(amt)}</td>
+        </tr>
+      `;
+    });
+
+    // Process adjustments (amount is stored positive for bonus and negative for advance)
     adjustments.forEach(adj => {
       const isPaid = adj.payment_status === 'paid';
       const isBonus = adj.type === 'bonus';
-      const amt = Number(adj.amount) * (isBonus ? 1 : -1);
+      const amt = Number(adj.amount);
       
       if (isPaid) totalPaid += amt;
       else totalUnpaid += amt;
@@ -1111,7 +1235,7 @@ async function printTeacherInvoice() {
           <td>${adj.date}</td>
           <td>${isBonus ? 'Bonus: ' : 'Cash Advance: '}${adj.description || (isBonus ? 'Performance credit' : 'Deduction')}</td>
           <td style="color:${isPaid ? '#059669' : '#d97706'}">${isPaid ? 'Settled' : 'Unpaid'}</td>
-          <td style="color:${amt < 0 ? '#dc2626' : '#059669'}">${amt >= 0 ? '+' : ''}$${amt.toFixed(2)}</td>
+          <td style="color:${amt < 0 ? '#dc2626' : '#059669'}">${amt >= 0 ? '+' : '-'}${Auth.formatCurrency(Math.abs(amt))}</td>
         </tr>
       `;
     });
@@ -1265,11 +1389,11 @@ async function printTeacherInvoice() {
                 <h4 style="margin: 0 0 10px 0; color: #4f46e5;">Faculty Details:</h4>
                 <p><strong>Name:</strong> ${teacher.name}</p>
                 <p><strong>Phone:</strong> ${teacher.phone || '-'}</p>
-                <p><strong>Payout Rate:</strong> $${Number(teacher.rate_per_session).toFixed(2)} / Session</p>
+                <p><strong>Payout Rate:</strong> ${isMonthly ? 'Monthly (N/A)' : `${Auth.formatCurrency(teacher.rate_per_session)} / Session`}</p>
               </div>
               <div style="border-left: 1px solid #e2e8f0; padding-left: 20px;">
                 <h4 style="margin: 0 0 10px 0; color: #4f46e5;">Account Type:</h4>
-                <p><strong>Billing Type:</strong> ${teacher.payment_type === 'session' ? 'Per Session Payout' : 'Monthly Salary'}</p>
+                <p><strong>Payout Type:</strong> ${Auth.formatPaymentType(teacher.payment_type)}</p>
                 <p><strong>Last Paid Date:</strong> ${teacher.last_received_payment || 'N/A'}</p>
               </div>
             </div>
@@ -1293,12 +1417,12 @@ async function printTeacherInvoice() {
               <tr>
                 <td colspan="2"></td>
                 <td class="summary-title">Total Settled (Paid):</td>
-                <td class="summary-val" style="color:#059669;">$${totalSettled.toFixed(2)}</td>
+                <td class="summary-val" style="color:#059669;">${Auth.formatCurrency(totalSettled)}</td>
               </tr>
               <tr class="outstanding-row">
                 <td colspan="2"></td>
                 <td class="summary-title" style="text-align: right;">Total Outstanding Unpaid:</td>
-                <td class="summary-val" style="text-align: right;">$${netOutstanding.toFixed(2)}</td>
+                <td class="summary-val" style="text-align: right;">${Auth.formatCurrency(netOutstanding)}</td>
               </tr>
             </table>
 
@@ -1388,4 +1512,206 @@ function openLocationMap(teacherName, userLat, userLon, centerLat, centerLon, ce
 
 function closeLocationModal() {
   document.getElementById('locationModal').classList.remove('active');
+}
+
+// ----------------------------------------------------
+// 10. SESSIONS LOG & BOOKING MANAGEMENT
+// ----------------------------------------------------
+async function fetchAdminSessions() {
+  try {
+    const teacherId = document.getElementById('filterSessionTeacher')?.value || '';
+    const date = document.getElementById('filterSessionDate')?.value || '';
+    const paymentStatus = document.getElementById('filterSessionPaymentStatus')?.value || '';
+
+    const params = new URLSearchParams();
+    if (teacherId) params.append('teacher_id', teacherId);
+    if (date) params.append('date', date);
+    if (paymentStatus) params.append('payment_status', paymentStatus);
+
+    let url = '/api/admin/time-slots';
+    if (params.toString()) {
+      url += `?${params.toString()}`;
+    }
+
+    const response = await fetch(url);
+    const data = await response.json();
+
+    if (data.success) {
+      const tbody = document.getElementById('adminSessionsTableBody');
+      if (!tbody) return;
+      tbody.innerHTML = '';
+
+      if (data.slots.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="7" style="text-align:center; color:var(--text-muted); padding:25px 0;">No sessions found matching filters.</td></tr>';
+        return;
+      }
+
+      data.slots.forEach(slot => {
+        const tr = document.createElement('tr');
+        const timeStr = slot.end_time ? `${slot.start_time} → ${slot.end_time}` : slot.start_time;
+        const isMonthly = slot.payment_type === 'monthly';
+
+        const payBadge = isMonthly
+          ? `<span class="badge badge-info">Monthly</span>`
+          : (slot.payment_status === 'paid'
+            ? `<span class="badge badge-success" title="Paid on ${slot.payment_date ? slot.payment_date.slice(0, 10) : ''}">Paid</span>`
+            : `<span class="badge badge-danger">Unpaid</span>`);
+
+        let payActionBtn = '';
+        if (!isMonthly && slot.payment_status !== 'paid') {
+          payActionBtn = `<button class="action-btn pay" onclick="markSessionAsPaid('${slot.id}')" title="Mark session as paid">💵 Pay</button>`;
+        }
+
+        const priceDisplay = isMonthly ? '—' : Auth.formatCurrency(slot.price);
+
+        tr.innerHTML = `
+          <td><code>${slot.date}</code></td>
+          <td><strong>${slot.teacher_name || 'Teacher'}</strong></td>
+          <td><code>${timeStr}</code></td>
+          <td style="color:var(--color-success); font-weight:700;">${priceDisplay}</td>
+          <td style="color:var(--text-secondary); max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${slot.notes || ''}">${slot.notes || '-'}</td>
+          <td>${payBadge}</td>
+          <td class="no-print">
+            <div class="action-buttons" style="display:flex; gap:6px; align-items:center;">
+              ${payActionBtn}
+              <button class="action-btn delete" onclick="deleteAdminSession('${slot.id}')" title="Delete Session">🗑️ Delete</button>
+            </div>
+          </td>
+        `;
+        tbody.appendChild(tr);
+      });
+    }
+  } catch (error) {
+    console.error('Fetch admin sessions error:', error);
+  }
+}
+
+function clearSessionFilters() {
+  const teacherEl = document.getElementById('filterSessionTeacher');
+  const dateEl = document.getElementById('filterSessionDate');
+  const statusEl = document.getElementById('filterSessionPaymentStatus');
+  if (teacherEl) teacherEl.value = '';
+  if (dateEl) dateEl.value = '';
+  if (statusEl) statusEl.value = '';
+  fetchAdminSessions();
+}
+
+function viewTeacherSessions(teacherId) {
+  // Find sessions nav link
+  const navLink = document.querySelector('.nav-link[onclick*="sessions"]');
+  switchTab('sessions', navLink);
+  
+  // Set teacher in filter
+  const filterSelect = document.getElementById('filterSessionTeacher');
+  if (filterSelect) {
+    filterSelect.value = teacherId;
+  }
+  fetchAdminSessions();
+}
+
+function openAddSessionModal(preselectedTeacherId = null) {
+  const modal = document.getElementById('sessionModal');
+  const form = document.getElementById('adminSessionForm');
+  if (!modal || !form) return;
+  form.reset();
+
+  const today = new Date().toISOString().split('T')[0];
+  document.getElementById('sessionDateInput').value = today;
+
+  if (preselectedTeacherId) {
+    const sel = document.getElementById('sessionTeacherSelect');
+    if (sel) sel.value = preselectedTeacherId;
+  }
+
+  modal.classList.add('active');
+}
+
+function closeSessionModal() {
+  const modal = document.getElementById('sessionModal');
+  if (modal) modal.classList.remove('active');
+}
+
+async function handleAdminSessionSubmit(e) {
+  e.preventDefault();
+  const teacherId = document.getElementById('sessionTeacherSelect').value;
+  const date = document.getElementById('sessionDateInput').value;
+  const startTime = document.getElementById('sessionStartTimeInput').value;
+  const endTime = document.getElementById('sessionEndTimeInput').value;
+  const price = document.getElementById('sessionPriceInput').value;
+  const notes = document.getElementById('sessionNotesInput').value;
+
+  if (!teacherId || !date || !startTime || price === '') {
+    Auth.showToast('Please fill all required fields.', 'warning');
+    return;
+  }
+
+  Auth.setLoading(true);
+  try {
+    const res = await fetch('/api/admin/time-slots', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        teacher_id: teacherId,
+        date,
+        start_time: startTime,
+        end_time: endTime || null,
+        price: Number(price),
+        notes: notes || ''
+      })
+    });
+    const data = await res.json();
+    Auth.setLoading(false);
+
+    if (data.success) {
+      Auth.showToast(data.message, 'success');
+      closeSessionModal();
+      fetchAdminSessions();
+      fetchTeachers(); // to refresh teacher summary balances
+    } else {
+      Auth.showToast(data.message || 'Error creating session.', 'error');
+    }
+  } catch (error) {
+    Auth.setLoading(false);
+    console.error('Error creating admin session:', error);
+  }
+}
+
+async function markSessionAsPaid(id) {
+  if (!confirm('Mark this session as paid?')) return;
+  Auth.setLoading(true);
+  try {
+    const res = await fetch(`/api/admin/time-slots/${id}/pay`, { method: 'POST' });
+    const data = await res.json();
+    Auth.setLoading(false);
+    if (data.success) {
+      Auth.showToast(data.message, 'success');
+      fetchAdminSessions();
+      fetchTeachers();
+    } else {
+      Auth.showToast(data.message || 'Error updating payment.', 'error');
+    }
+  } catch (error) {
+    Auth.setLoading(false);
+    console.error(error);
+  }
+}
+
+async function deleteAdminSession(id) {
+  if (!confirm('Delete this session record?')) return;
+  Auth.setLoading(true);
+  try {
+    const res = await fetch(`/api/admin/time-slots/${id}`, { method: 'DELETE' });
+    const data = await res.json();
+    Auth.setLoading(false);
+    if (data.success) {
+      Auth.showToast(data.message, 'success');
+      fetchAdminSessions();
+      fetchTeachers();
+    } else {
+      Auth.showToast(data.message || 'Error deleting session.', 'error');
+    }
+  } catch (error) {
+    Auth.setLoading(false);
+    console.error(error);
+  }
 }

@@ -38,13 +38,13 @@
           <span class="profile-label">Phone</span>
           <span class="profile-value" id="tProfilePhone">-</span>
         </div>
-        <div class="profile-item">
+        <div class="profile-item" id="tProfileRateItem">
           <span class="profile-label">Session Rate</span>
-          <span class="profile-value" id="tProfileRate">₱0.00</span>
+          <span class="profile-value" id="tProfileRate"><span data-currency-symbol>₱</span>0.00</span>
         </div>
         <div class="profile-item">
-          <span class="profile-label">Schedule</span>
-          <span class="profile-value" id="tProfilePayment" style="text-transform: capitalize;">-</span>
+          <span class="profile-label">Payout Type</span>
+          <span class="profile-value" id="tProfilePayment">-</span>
         </div>
         <div class="profile-item">
           <span class="profile-label">Last Payout</span>
@@ -104,11 +104,10 @@
 
       <!-- 2. Check Out Panel -->
       <div class="glass-panel checkout-panel" id="checkoutPanel" style="display: none;">
-        <div class="checkout-title">🔒 Log Completed Sessions</div>
-        <div class="form-group" style="margin-bottom: 12px;">
-          <label class="form-label" for="sessionsCount">Number of Sessions Taught Today</label>
-          <input type="number" id="sessionsCount" class="form-input" min="0" max="10" value="1" required>
-        </div>
+        <div class="checkout-title">🏁 Check Out (Register Departure)</div>
+        <p style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 12px; text-align: center;">
+          Record your departure time from the center. Make sure to log each of your sessions with its custom rate in <strong>My Sessions</strong> below.
+        </p>
         <button class="btn btn-danger big-action-btn" id="checkoutBtn" onclick="performCheckout()">
           <span>🏁</span> Check Out
         </button>
@@ -119,17 +118,17 @@
     <div class="earnings-grid">
       <div class="glass-panel earnings-card">
         <span class="profile-label">Earnings (Today)</span>
-        <span class="earnings-value" id="earningsToday">₱0.00</span>
+        <span class="earnings-value" id="earningsToday"><span data-currency-symbol>₱</span>0.00</span>
         <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 4px;" id="sessionsToday">0 lectures</span>
       </div>
       <div class="glass-panel earnings-card">
         <span class="profile-label">Earnings (Month)</span>
-        <span class="earnings-value" id="earningsMonth">₱0.00</span>
+        <span class="earnings-value" id="earningsMonth"><span data-currency-symbol>₱</span>0.00</span>
         <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 4px;" id="sessionsMonth">0 lectures</span>
       </div>
       <div class="glass-panel earnings-card" style="border-image: linear-gradient(135deg, rgba(168, 85, 247, 0.4), rgba(99, 102, 241, 0.1)) 1;">
         <span class="profile-label">Earnings (Year)</span>
-        <span class="earnings-value" id="earningsYear" style="color: #a855f7;">₱0.00</span>
+        <span class="earnings-value" id="earningsYear" style="color: #a855f7;"><span data-currency-symbol>₱</span>0.00</span>
         <span style="font-size: 0.75rem; color: var(--text-muted); margin-top: 4px;" id="sessionsYear">0 lectures</span>
       </div>
     </div>
@@ -148,9 +147,9 @@
             <label class="form-label" style="font-size: 0.78rem;">Date</label>
             <input type="date" id="slotDate" class="form-input" style="font-size: 0.85rem; padding: 8px 10px;">
           </div>
-          <div>
-            <label class="form-label" style="font-size: 0.78rem;">Price (₱)</label>
-            <input type="number" id="slotPrice" class="form-input" placeholder="e.g. 200" min="0" step="0.01" style="font-size: 0.85rem; padding: 8px 10px;">
+          <div id="slotAdminRateWrap">
+            <label class="form-label" style="font-size: 0.78rem;">Rate (Set by Admin)</label>
+            <div id="slotAdminRateDisplay" class="form-input" style="font-size: 0.85rem; padding: 8px 10px; opacity: 0.85; cursor: not-allowed;"><span data-currency-symbol>₱</span>0.00</div>
           </div>
           <div>
             <label class="form-label" style="font-size: 0.78rem;">Start Time</label>

@@ -5,6 +5,7 @@ const morgan = require('morgan');
 const path = require('path');
 const dotenv = require('dotenv');
 const db = require('./src/db');
+const config = require('./src/config');
 
 // Load environment variables
 dotenv.config();
@@ -19,11 +20,33 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 
-// Initialize SQLite database
+// Initialize database
 db.initDB().then(() => {
-  console.log("SQLite DB integration completed.");
+  console.log("Database initialization completed.");
 }).catch(err => {
   console.error("Critical database initialization failure:", err);
+});
+
+// Public app config endpoint (currency, timezone)
+app.get('/api/config', async (req, res) => {
+  try {
+    const settings = await db.getSettings();
+    res.json({
+      success: true,
+      currencySymbol: config.CURRENCY_SYMBOL,
+      currencyCode: config.CURRENCY_CODE,
+      timezone: settings.center_timezone || config.DEFAULT_TIMEZONE,
+      payoutTypes: config.PAYOUT_TYPES
+    });
+  } catch (error) {
+    res.json({
+      success: true,
+      currencySymbol: config.CURRENCY_SYMBOL,
+      currencyCode: config.CURRENCY_CODE,
+      timezone: config.DEFAULT_TIMEZONE,
+      payoutTypes: config.PAYOUT_TYPES
+    });
+  }
 });
 
 // API Routes

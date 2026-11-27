@@ -11,6 +11,7 @@ let currentAccuracy = null;
 let centerLat = null;
 let centerLon = null;
 let centerRadius = null;
+let currentTeacherProfile = null;
 
 let isWatcherActive = false;
 
@@ -36,6 +37,7 @@ function calculateClientDistance(lat1, lon1, lat2, lon2) {
 
 // On Page Load
 document.addEventListener('DOMContentLoaded', async () => {
+  await Auth.loadConfig();
   // 1. Verify teacher session
   const teacher = await Auth.checkSession('teacher');
   if (teacher) {
@@ -47,24 +49,44 @@ document.addEventListener('DOMContentLoaded', async () => {
 async function loadTeacherDashboard() {
   Auth.setLoading(true);
   try {
+    await Auth.loadConfig();
     const response = await fetch('/api/teacher/dashboard');
     const data = await response.json();
     Auth.setLoading(false);
 
     if (data.success) {
+      currentTeacherProfile = data.profile;
+      const isMonthly = data.profile.payment_type === 'monthly';
+
       // Update profile info
       document.getElementById('tProfileName').innerText = data.profile.name;
       document.getElementById('tProfilePhone').innerText = data.profile.phone || 'N/A';
-      document.getElementById('tProfileRate').innerText = `₱${Number(data.profile.rate_per_session).toFixed(2)}`;
-      document.getElementById('tProfilePayment').innerText = data.profile.payment_type + ' payout';
+      document.getElementById('tProfilePayment').innerText = Auth.formatPaymentType(data.profile.payment_type);
       document.getElementById('tProfileLastPayment').innerText = data.profile.last_received_payment || 'No payments received';
 
-      // Update earnings summary
-      document.getElementById('earningsToday').innerText = `₱${Number(data.stats.todayEarnings).toFixed(2)}`;
+      const rateItemEl = document.getElementById('tProfileRateItem');
+      const slotRateWrap = document.getElementById('slotAdminRateWrap');
+      const slotRateDisplay = document.getElementById('slotAdminRateDisplay');
+
+      if (isMonthly) {
+        if (rateItemEl) rateItemEl.style.display = 'none';
+        if (slotRateWrap) {
+          slotRateWrap.style.display = 'block';
+          if (slotRateDisplay) slotRateDisplay.innerText = 'Monthly (No per-session rate)';
+        }
+      } else {
+        if (rateItemEl) rateItemEl.style.display = 'flex';
+        document.getElementById('tProfileRate').innerText = Auth.formatCurrency(data.profile.rate_per_session);
+        if (slotRateWrap) slotRateWrap.style.display = 'block';
+        if (slotRateDisplay) slotRateDisplay.innerText = Auth.formatCurrency(data.profile.rate_per_session);
+      }
+
+      // Update earnings summary (monthly teachers do not accrue per-session earnings)
+      document.getElementById('earningsToday').innerText = isMonthly ? Auth.formatCurrency(0) : Auth.formatCurrency(data.stats.todayEarnings);
       document.getElementById('sessionsToday').innerText = `${data.stats.todaySessions} session(s) logged`;
-      document.getElementById('earningsMonth').innerText = `₱${Number(data.stats.monthlyEarnings).toFixed(2)}`;
+      document.getElementById('earningsMonth').innerText = isMonthly ? Auth.formatCurrency(0) : Auth.formatCurrency(data.stats.monthlyEarnings);
       document.getElementById('sessionsMonth').innerText = `${data.stats.monthlySessions} session(s) logged`;
-      document.getElementById('earningsYear').innerText = `₱${Number(data.stats.yearlyEarnings).toFixed(2)}`;
+      document.getElementById('earningsYear').innerText = isMonthly ? Auth.formatCurrency(0) : Auth.formatCurrency(data.stats.yearlyEarnings);
       document.getElementById('sessionsYear').innerText = `${data.stats.yearlySessions} session(s) logged`;
 
       // Cache center coordinates
@@ -381,12 +403,7 @@ async function performCheckout() {
   }
 
   const sessionsInput = document.getElementById('sessionsCount');
-  const count = parseInt(sessionsInput.value, 10);
-
-  if (isNaN(count) || count < 0) {
-    Auth.showToast('Please enter a valid session count.', 'warning');
-    return;
-  }
+  const count = sessionsInput ? (parseInt(sessionsInput.value, 10) || 0) : 0;
 
   Auth.setLoading(true);
   try {
@@ -441,8 +458,8 @@ async function loadTeacherLedger() {
           : '<span class="badge badge-danger" style="font-size:0.75rem; padding:2px 8px;">Advance</span>';
 
         let amountText = adj.type === 'bonus' 
-          ? `<span style="color:var(--color-success); font-weight:600;">+₱${Math.abs(adj.amount).toFixed(2)}</span>`
-          : `<span style="color:var(--color-danger); font-weight:600;">-₱${Math.abs(adj.amount).toFixed(2)}</span>`;
+          ? `<span style="color:var(--color-success); font-weight:600;">+${Auth.formatCurrency(Math.abs(adj.amount))}</span>`
+          : `<span style="color:var(--color-danger); font-weight:600;">-${Auth.formatCurrency(Math.abs(adj.amount))}</span>`;
 
         const statusBadge = adj.payment_status === 'paid'
           ? `<span class="badge badge-success" style="font-size:0.75rem; padding:2px 8px;">Settled</span>`
@@ -492,19 +509,24 @@ async function loadSessions() {
       tr.style = 'border-bottom: 1px solid rgba(255,255,255,0.05);';
 
       const timeStr = slot.end_time ? `${slot.start_time} → ${slot.end_time}` : slot.start_time;
+      const isMonthly = currentTeacherProfile && currentTeacherProfile.payment_type === 'monthly';
 
-      const payBadge = slot.payment_status === 'paid'
-        ? `<span style="background:rgba(16,185,129,0.15); color:#10b981; border-radius:6px; padding:2px 7px; font-size:0.75rem;">Paid</span>`
-        : `<span style="background:rgba(239,68,68,0.15); color:#ef4444; border-radius:6px; padding:2px 7px; font-size:0.75rem;">Unpaid</span>`;
+      const payBadge = isMonthly
+        ? `<span style="background:rgba(148,163,184,0.15); color:var(--text-muted); border-radius:6px; padding:2px 7px; font-size:0.75rem;">Monthly</span>`
+        : (slot.payment_status === 'paid'
+          ? `<span style="background:rgba(16,185,129,0.15); color:#10b981; border-radius:6px; padding:2px 7px; font-size:0.75rem;">Paid</span>`
+          : `<span style="background:rgba(239,68,68,0.15); color:#ef4444; border-radius:6px; padding:2px 7px; font-size:0.75rem;">Unpaid</span>`);
+
+      const priceText = isMonthly ? '—' : Auth.formatCurrency(slot.price);
 
       tr.innerHTML = `
         <td style="padding: 9px 5px;"><code style="font-size:0.8rem;">${slot.date}</code></td>
         <td style="padding: 9px 5px; white-space:nowrap; color:var(--text-secondary);">${timeStr}</td>
-        <td style="padding: 9px 5px; font-weight:700; color:#10b981;">₱${Number(slot.price).toFixed(2)}</td>
+        <td style="padding: 9px 5px; font-weight:700; color:#10b981;">${priceText}</td>
         <td style="padding: 9px 5px;">${payBadge}</td>
         <td style="padding: 9px 5px; color:var(--text-muted); max-width:120px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${slot.notes || ''}">${slot.notes || '-'}</td>
         <td style="padding: 9px 5px;">
-          <button onclick="deleteSession('${slot.id}')" style="background:rgba(239,68,68,0.15); color:#ef4444; border:none; border-radius:6px; padding:4px 8px; cursor:pointer; font-size:0.8rem;">🗑</button>
+          <button onclick="deleteSession('${slot.id}')" title="Delete Session" aria-label="Delete Session" style="background:rgba(239,68,68,0.15); color:#ef4444; border:none; border-radius:6px; padding:4px 8px; cursor:pointer; font-size:0.8rem;">🗑 Delete</button>
         </td>
       `;
       tbody.appendChild(tr);
@@ -519,15 +541,10 @@ async function addSession() {
   const date = document.getElementById('slotDate').value;
   const startTime = document.getElementById('slotStartTime').value;
   const endTime = document.getElementById('slotEndTime').value;
-  const price = document.getElementById('slotPrice').value;
   const notes = document.getElementById('slotNotes').value;
 
-  if (!date || !startTime || price === '') {
-    Auth.showToast('Please fill in Date, Start Time, and Price.', 'warning');
-    return;
-  }
-  if (Number(price) < 0) {
-    Auth.showToast('Price cannot be negative.', 'warning');
+  if (!date || !startTime) {
+    Auth.showToast('Please fill in Date and Start Time.', 'warning');
     return;
   }
 
@@ -536,7 +553,7 @@ async function addSession() {
     const res = await fetch('/api/teacher/time-slots', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ date, start_time: startTime, end_time: endTime || null, price: Number(price), notes })
+      body: JSON.stringify({ date, start_time: startTime, end_time: endTime || null, notes })
     });
     const data = await res.json();
     Auth.setLoading(false);
@@ -546,9 +563,9 @@ async function addSession() {
       // Reset form fields (keep date)
       document.getElementById('slotStartTime').value = '';
       document.getElementById('slotEndTime').value = '';
-      document.getElementById('slotPrice').value = '';
       document.getElementById('slotNotes').value = '';
       loadSessions();
+      loadTeacherDashboard();
     } else {
       Auth.showToast(data.message || 'Failed to save session.', 'error');
     }
@@ -569,6 +586,7 @@ async function deleteSession(id) {
     if (data.success) {
       Auth.showToast('Session deleted.', 'success');
       loadSessions();
+      loadTeacherDashboard();
     } else {
       Auth.showToast(data.message || 'Failed to delete.', 'error');
     }

@@ -2,6 +2,8 @@ const admin = require('firebase-admin');
 const path = require('path');
 const fs = require('fs');
 const bcrypt = require('bcryptjs');
+const config = require('./config');
+const payroll = require('./payroll');
 
 let serviceAccount;
 if (process.env.FIREBASE_SERVICE_ACCOUNT) {
@@ -58,14 +60,25 @@ const updateSetting = async (key, value) => {
 };
 
 const getSettings = async () => {
-  if (!db) return { center_lat: 30.0444, center_lon: 31.2357, center_radius: 100 };
-  const latDoc = await db.collection('settings').doc('center_lat').get();
-  const lonDoc = await db.collection('settings').doc('center_lon').get();
-  const radDoc = await db.collection('settings').doc('center_radius').get();
+  if (!db) {
+    return {
+      center_lat: 30.0444,
+      center_lon: 31.2357,
+      center_radius: 100,
+      center_timezone: config.DEFAULT_TIMEZONE
+    };
+  }
+  const [latDoc, lonDoc, radDoc, tzDoc] = await Promise.all([
+    db.collection('settings').doc('center_lat').get(),
+    db.collection('settings').doc('center_lon').get(),
+    db.collection('settings').doc('center_radius').get(),
+    db.collection('settings').doc('center_timezone').get()
+  ]);
   return {
     center_lat: latDoc.exists ? Number(latDoc.data().value) : 30.0444,
     center_lon: lonDoc.exists ? Number(lonDoc.data().value) : 31.2357,
-    center_radius: radDoc.exists ? Number(radDoc.data().value) : 100
+    center_radius: radDoc.exists ? Number(radDoc.data().value) : 100,
+    center_timezone: tzDoc.exists ? String(tzDoc.data().value) : config.DEFAULT_TIMEZONE
   };
 };
 
@@ -186,13 +199,13 @@ const getTimeSlotsByTeacher = async (teacherId, filters = {}) => {
   let query = db.collection('time_slots').where('teacher_id', '==', teacherId);
   if (filters.date) query = query.where('date', '==', filters.date);
   const snapshot = await query.get();
-  const slots = [];
+  let slots = [];
   snapshot.forEach(doc => slots.push(mapDoc(doc)));
   if (filters.start_date) {
-    slots.filter(s => s.date >= filters.start_date);
+    slots = slots.filter(s => s.date >= filters.start_date);
   }
   if (filters.end_date) {
-    slots.filter(s => s.date <= filters.end_date);
+    slots = slots.filter(s => s.date <= filters.end_date);
   }
   slots.sort((a, b) => {
     if (a.date !== b.date) return b.date.localeCompare(a.date);
@@ -209,23 +222,33 @@ const getAllTimeSlots = async (filters = {}) => {
   if (filters.payment_status) query = query.where('payment_status', '==', filters.payment_status);
   if (filters.date) query = query.where('date', '==', filters.date);
 
-  const snapshot = await query.get();
+  const [snapshot, usersSnapshot] = await Promise.all([
+    query.get(),
+    db.collection('users').get()
+  ]);
+
   let slots = [];
   snapshot.forEach(doc => slots.push(mapDoc(doc)));
 
   if (filters.start_date) slots = slots.filter(s => s.date >= filters.start_date);
   if (filters.end_date) slots = slots.filter(s => s.date <= filters.end_date);
 
-  // Join teacher info
-  const usersSnapshot = await db.collection('users').get();
   const usersMap = {};
   usersSnapshot.forEach(doc => { usersMap[doc.id] = doc.data(); });
 
-  slots = slots.map(slot => ({
-    ...slot,
-    teacher_name: usersMap[slot.teacher_id]?.name || 'Unknown',
-    teacher_phone: usersMap[slot.teacher_id]?.phone || ''
-  }));
+  slots = slots.map(slot => {
+    const teacher = usersMap[slot.teacher_id] || {};
+    const paymentType = teacher.payment_type || 'session';
+    const effectivePrice = payroll.getEffectiveSlotPrice(slot, teacher.rate_per_session, paymentType);
+    return {
+      ...slot,
+      price: effectivePrice,
+      teacher_name: teacher.name || 'Unknown',
+      teacher_phone: teacher.phone || '',
+      payment_type: paymentType,
+      rate_per_session: Number(teacher.rate_per_session) || 0
+    };
+  });
 
   slots.sort((a, b) => {
     if (a.date !== b.date) return b.date.localeCompare(a.date);
@@ -268,15 +291,19 @@ const createAttendance = async (data) => {
     date: data.date,
     check_in_time: data.check_in_time,
     check_out_time: data.check_out_time || null,
+    check_in_at: data.check_in_at || new Date().toISOString(),
+    check_out_at: data.check_out_at || null,
     check_in_lat: Number(data.check_in_lat),
     check_in_lon: Number(data.check_in_lon),
     check_out_lat: data.check_out_lat !== undefined && data.check_out_lat !== null ? Number(data.check_out_lat) : null,
     check_out_lon: data.check_out_lon !== undefined && data.check_out_lon !== null ? Number(data.check_out_lon) : null,
     sessions_count: Number(data.sessions_count) || 0,
-    earnings: Number(data.earnings) || 0,
+    earnings: payroll.roundCurrency(data.earnings || 0),
     status: data.status || 'present',
     is_fake_gps: Number(data.is_fake_gps) || 0,
     fake_gps_details: data.fake_gps_details || null,
+    flag_approved: data.flag_approved !== undefined ? Boolean(data.flag_approved) : false,
+    flag_approved_at: data.flag_approved_at || null,
     payment_status: data.payment_status || 'unpaid',
     payment_date: data.payment_date || null,
     check_in_type: data.check_in_type || 'gps'
@@ -288,17 +315,28 @@ const updateAttendance = async (id, data) => {
   if (!db) return;
   const updates = {};
   if (data.check_out_time !== undefined) updates.check_out_time = data.check_out_time;
+  if (data.check_out_at !== undefined) updates.check_out_at = data.check_out_at;
   if (data.check_out_lat !== undefined) updates.check_out_lat = data.check_out_lat !== null ? Number(data.check_out_lat) : null;
   if (data.check_out_lon !== undefined) updates.check_out_lon = data.check_out_lon !== null ? Number(data.check_out_lon) : null;
   if (data.sessions_count !== undefined) updates.sessions_count = Number(data.sessions_count);
-  if (data.earnings !== undefined) updates.earnings = Number(data.earnings);
+  if (data.earnings !== undefined) updates.earnings = payroll.roundCurrency(data.earnings);
   if (data.status !== undefined) updates.status = data.status;
   if (data.is_fake_gps !== undefined) updates.is_fake_gps = Number(data.is_fake_gps);
   if (data.fake_gps_details !== undefined) updates.fake_gps_details = data.fake_gps_details;
+  if (data.flag_approved !== undefined) updates.flag_approved = Boolean(data.flag_approved);
+  if (data.flag_approved_at !== undefined) updates.flag_approved_at = data.flag_approved_at;
   if (data.payment_status !== undefined) updates.payment_status = data.payment_status;
   if (data.payment_date !== undefined) updates.payment_date = data.payment_date;
   
   await db.collection('attendance').doc(id).update(updates);
+};
+
+const approveAttendanceFlag = async (id) => {
+  if (!db) return;
+  await db.collection('attendance').doc(id).update({
+    flag_approved: true,
+    flag_approved_at: new Date().toISOString()
+  });
 };
 
 const getActiveAttendance = async (teacherId) => {
@@ -351,12 +389,21 @@ const getAttendanceLogs = async (filters = {}) => {
     usersMap[doc.id] = doc.data();
   });
   
-  logs = logs.map(log => ({
-    ...log,
-    teacher_name: usersMap[log.teacher_id]?.name || 'Unknown',
-    teacher_phone: usersMap[log.teacher_id]?.phone || '',
-    rate_per_session: usersMap[log.teacher_id]?.rate_per_session || 0
-  }));
+  logs = logs.map(log => {
+    const teacher = usersMap[log.teacher_id] || {};
+    const paymentType = teacher.payment_type || 'session';
+    const ratePerSession = Number(teacher.rate_per_session) || 0;
+    const effectiveEarnings = payroll.getEffectiveAttendanceEarnings(log, ratePerSession, paymentType);
+    return {
+      ...log,
+      teacher_name: teacher.name || 'Unknown',
+      teacher_phone: teacher.phone || '',
+      rate_per_session: ratePerSession,
+      payment_type: paymentType,
+      flag_approved: Boolean(log.flag_approved),
+      earnings: effectiveEarnings
+    };
+  });
   
   // Sort by date DESC, check_in_time DESC
   logs.sort((a, b) => {
@@ -387,14 +434,21 @@ const payAllTeacherAttendance = async (teacherId, payDate) => {
   if (snapshot.empty) return { changes: 0 };
   
   const batch = db.batch();
+  let count = 0;
   snapshot.docs.forEach(doc => {
+    const data = doc.data();
+    // Never settle unapproved flagged records
+    if (payroll.isUnapprovedFlagged(data)) return;
     batch.update(doc.ref, {
       payment_status: 'paid',
       payment_date: payDate
     });
+    count += 1;
   });
-  await batch.commit();
-  return { changes: snapshot.size };
+  if (count > 0) {
+    await batch.commit();
+  }
+  return { changes: count };
 };
 
 // ----------------------------------------------------
@@ -503,11 +557,27 @@ const getTeacherStats = async (teacherId, todayStr) => {
     yearlyEarnings: 0, yearlySessions: 0
   };
   
-  const attSnapshot = await db.collection('attendance').where('teacher_id', '==', teacherId).get();
-  const adjSnapshot = await db.collection('adjustments').where('teacher_id', '==', teacherId).get();
-  
+  const [teacherDoc, attSnapshot, adjSnapshot, slotsSnapshot] = await Promise.all([
+    db.collection('users').doc(teacherId).get(),
+    db.collection('attendance').where('teacher_id', '==', teacherId).get(),
+    db.collection('adjustments').where('teacher_id', '==', teacherId).get(),
+    db.collection('time_slots').where('teacher_id', '==', teacherId).where('status', '==', 'booked').get()
+  ]);
+
+  const teacherData = teacherDoc.exists ? teacherDoc.data() : {};
+  const paymentType = teacherData.payment_type || 'session';
+  const teacherRate = Number(teacherData.rate_per_session) || 0;
+
   const todayMonth = todayStr.slice(0, 7);
   const todayYear = todayStr.slice(0, 4);
+
+  // Group manual time slots by date
+  const slotsByDate = {};
+  slotsSnapshot.forEach(doc => {
+    const data = doc.data();
+    if (!slotsByDate[data.date]) slotsByDate[data.date] = [];
+    slotsByDate[data.date].push(data);
+  });
   
   let todayEarnings = 0;
   let todaySessions = 0;
@@ -516,43 +586,71 @@ const getTeacherStats = async (teacherId, todayStr) => {
   let yearlyEarnings = 0;
   let yearlySessions = 0;
   
+  // 1. Process manual time slots first (primary source for lectures & admin-enforced prices)
+  for (const [date, daySlots] of Object.entries(slotsByDate)) {
+    const dayEarnings = paymentType === 'monthly'
+      ? 0
+      : payroll.sumCurrency(daySlots.map(s => payroll.getEffectiveSlotPrice(s, teacherRate, paymentType)));
+    const dayCount = daySlots.length;
+
+    if (date === todayStr) {
+      todayEarnings = payroll.roundCurrency(todayEarnings + dayEarnings);
+      todaySessions += dayCount;
+    }
+    if (date.startsWith(todayMonth)) {
+      monthlyEarnings = payroll.roundCurrency(monthlyEarnings + dayEarnings);
+      monthlySessions += dayCount;
+    }
+    if (date.startsWith(todayYear)) {
+      yearlyEarnings = payroll.roundCurrency(yearlyEarnings + dayEarnings);
+      yearlySessions += dayCount;
+    }
+  }
+
+  // 2. Process attendance records (only for dates with NO manual time slots; exclude unapproved flagged)
   attSnapshot.forEach(doc => {
     const data = doc.data();
+    if (slotsByDate[data.date] && slotsByDate[data.date].length > 0) {
+      return;
+    }
+    if (payroll.isUnapprovedFlagged(data)) {
+      return;
+    }
+
+    const effectiveEarnings = payroll.getEffectiveAttendanceEarnings(data, teacherRate, paymentType);
+    const sessions = Number(data.sessions_count) || 0;
+
     const isToday = data.date === todayStr;
     const isThisMonth = data.date.startsWith(todayMonth);
     const isThisYear = data.date.startsWith(todayYear);
     
     if (isToday) {
-      todayEarnings += Number(data.earnings) || 0;
-      todaySessions += Number(data.sessions_count) || 0;
+      todayEarnings = payroll.roundCurrency(todayEarnings + effectiveEarnings);
+      todaySessions += sessions;
     }
     if (isThisMonth) {
-      monthlyEarnings += Number(data.earnings) || 0;
-      monthlySessions += Number(data.sessions_count) || 0;
+      monthlyEarnings = payroll.roundCurrency(monthlyEarnings + effectiveEarnings);
+      monthlySessions += sessions;
     }
     if (isThisYear) {
-      yearlyEarnings += Number(data.earnings) || 0;
-      yearlySessions += Number(data.sessions_count) || 0;
+      yearlyEarnings = payroll.roundCurrency(yearlyEarnings + effectiveEarnings);
+      yearlySessions += sessions;
     }
   });
   
+  // 3. Process financial adjustments (bonuses and advances)
   adjSnapshot.forEach(doc => {
     const data = doc.data();
+    const amt = payroll.roundCurrency(data.amount || 0);
     const isToday = data.date === todayStr;
     const isThisMonth = data.date.startsWith(todayMonth);
     const isThisYear = data.date.startsWith(todayYear);
     
-    if (isToday) {
-      todayEarnings += Number(data.amount) || 0;
-    }
-    if (isThisMonth) {
-      monthlyEarnings += Number(data.amount) || 0;
-    }
-    if (isThisYear) {
-      yearlyEarnings += Number(data.amount) || 0;
-    }
+    if (isToday) todayEarnings = payroll.roundCurrency(todayEarnings + amt);
+    if (isThisMonth) monthlyEarnings = payroll.roundCurrency(monthlyEarnings + amt);
+    if (isThisYear) yearlyEarnings = payroll.roundCurrency(yearlyEarnings + amt);
   });
-  
+
   return {
     todayEarnings,
     todaySessions,
@@ -573,11 +671,22 @@ const getAdminDashboardStats = async (todayStr) => {
   const todayMonth = todayStr.slice(0, 7);
   const todayYear = todayStr.slice(0, 4);
 
-  const snapshot = await db.collection('attendance').get();
+  const [snapshot, slotsSnapshot, adjSnapshot, usersSnapshot] = await Promise.all([
+    db.collection('attendance').get(),
+    db.collection('time_slots').where('status', '==', 'booked').get(),
+    db.collection('adjustments').get(),
+    db.collection('users').get()
+  ]);
+
   const attLogs = [];
   snapshot.forEach(doc => attLogs.push(mapDoc(doc)));
 
-  const usersSnapshot = await db.collection('users').get();
+  const slotsList = [];
+  slotsSnapshot.forEach(doc => slotsList.push(mapDoc(doc)));
+
+  const adjList = [];
+  adjSnapshot.forEach(doc => adjList.push(mapDoc(doc)));
+
   const usersMap = {};
   usersSnapshot.forEach(doc => {
     usersMap[doc.id] = doc.data();
@@ -592,46 +701,112 @@ const getAdminDashboardStats = async (todayStr) => {
   const topTeachersMap = {};
   const livePresence = [];
 
+  const slotsByTeacherDate = {};
+  slotsList.forEach(slot => {
+    const key = `${slot.teacher_id}_${slot.date}`;
+    if (!slotsByTeacherDate[key]) slotsByTeacherDate[key] = [];
+    slotsByTeacherDate[key].push(slot);
+  });
+
+  // 1. Process attendance records
   attLogs.forEach(log => {
     const isToday = log.date === todayStr;
     const isThisMonth = log.date.startsWith(todayMonth);
     const isThisYear = log.date.startsWith(todayYear);
+    const teacher = usersMap[log.teacher_id] || {};
+    const paymentType = teacher.payment_type || 'session';
+    const teacherRate = Number(teacher.rate_per_session) || 0;
 
     if (isToday) {
       uniqueTeachersToday.add(log.teacher_id);
-      sessionsToday += Number(log.sessions_count) || 0;
-      earningsToday += Number(log.earnings) || 0;
       
       if (log.status === 'present') {
         livePresence.push({
           teacher_id: log.teacher_id,
-          name: usersMap[log.teacher_id]?.name || 'Unknown',
-          phone: usersMap[log.teacher_id]?.phone || '',
+          name: teacher.name || 'Unknown',
+          phone: teacher.phone || '',
           check_in_time: log.check_in_time,
+          check_in_at: log.check_in_at || null,
           check_in_type: log.check_in_type || 'gps'
         });
       }
     }
 
+    const key = `${log.teacher_id}_${log.date}`;
+    const hasManualSlots = slotsByTeacherDate[key] && slotsByTeacherDate[key].length > 0;
+
+    if (!hasManualSlots && !payroll.isUnapprovedFlagged(log)) {
+      const sess = Number(log.sessions_count) || 0;
+      const earn = payroll.getEffectiveAttendanceEarnings(log, teacherRate, paymentType);
+
+      if (isToday) {
+        sessionsToday += sess;
+        earningsToday = payroll.roundCurrency(earningsToday + earn);
+      }
+      if (isThisMonth) {
+        earningsMonth = payroll.roundCurrency(earningsMonth + earn);
+        if (teacher.role === 'teacher') {
+          if (!topTeachersMap[log.teacher_id]) {
+            topTeachersMap[log.teacher_id] = {
+              name: teacher.name || 'Unknown',
+              total_sessions: 0,
+              days_present: 0
+            };
+          }
+          topTeachersMap[log.teacher_id].total_sessions += sess;
+          topTeachersMap[log.teacher_id].days_present += 1;
+        }
+      }
+      if (isThisYear) {
+        earningsYear = payroll.roundCurrency(earningsYear + earn);
+      }
+    }
+  });
+
+  // 2. Process manual time slots
+  slotsList.forEach(slot => {
+    const isToday = slot.date === todayStr;
+    const isThisMonth = slot.date.startsWith(todayMonth);
+    const isThisYear = slot.date.startsWith(todayYear);
+    const teacher = usersMap[slot.teacher_id] || {};
+    const paymentType = teacher.payment_type || 'session';
+    const teacherRate = Number(teacher.rate_per_session) || 0;
+    const price = payroll.getEffectiveSlotPrice(slot, teacherRate, paymentType);
+
+    if (isToday) {
+      sessionsToday += 1;
+      earningsToday = payroll.roundCurrency(earningsToday + price);
+    }
+
     if (isThisMonth) {
-      earningsMonth += Number(log.earnings) || 0;
-      
-      if (usersMap[log.teacher_id]?.role === 'teacher') {
-        if (!topTeachersMap[log.teacher_id]) {
-          topTeachersMap[log.teacher_id] = {
-            name: usersMap[log.teacher_id]?.name || 'Unknown',
+      earningsMonth = payroll.roundCurrency(earningsMonth + price);
+      if (teacher.role === 'teacher') {
+        if (!topTeachersMap[slot.teacher_id]) {
+          topTeachersMap[slot.teacher_id] = {
+            name: teacher.name || 'Unknown',
             total_sessions: 0,
             days_present: 0
           };
         }
-        topTeachersMap[log.teacher_id].total_sessions += Number(log.sessions_count) || 0;
-        topTeachersMap[log.teacher_id].days_present += 1;
+        topTeachersMap[slot.teacher_id].total_sessions += 1;
       }
     }
 
     if (isThisYear) {
-      earningsYear += Number(log.earnings) || 0;
+      earningsYear = payroll.roundCurrency(earningsYear + price);
     }
+  });
+
+  // 3. Process adjustments (bonuses and advances)
+  adjList.forEach(adj => {
+    const isToday = adj.date === todayStr;
+    const isThisMonth = adj.date.startsWith(todayMonth);
+    const isThisYear = adj.date.startsWith(todayYear);
+    const amt = payroll.roundCurrency(adj.amount || 0);
+
+    if (isToday) earningsToday = payroll.roundCurrency(earningsToday + amt);
+    if (isThisMonth) earningsMonth = payroll.roundCurrency(earningsMonth + amt);
+    if (isThisYear) earningsYear = payroll.roundCurrency(earningsYear + amt);
   });
 
   const topTeachers = Object.values(topTeachersMap)
@@ -672,9 +847,12 @@ const getTeachersListWithStats = async (todayStr) => {
   const todayMonth = todayStr.slice(0, 7);
   const todayYear = todayStr.slice(0, 4);
 
-  const teachers = await getAllTeachers();
-  const attSnapshot = await db.collection('attendance').get();
-  const adjSnapshot = await db.collection('adjustments').get();
+  const [teachers, attSnapshot, adjSnapshot, slotsSnapshot] = await Promise.all([
+    getAllTeachers(),
+    db.collection('attendance').get(),
+    db.collection('adjustments').get(),
+    db.collection('time_slots').where('status', '==', 'booked').get()
+  ]);
 
   const attLogs = [];
   attSnapshot.forEach(doc => attLogs.push(mapDoc(doc)));
@@ -682,72 +860,93 @@ const getTeachersListWithStats = async (todayStr) => {
   const adjustments = [];
   adjSnapshot.forEach(doc => adjustments.push(mapDoc(doc)));
 
+  const slots = [];
+  slotsSnapshot.forEach(doc => slots.push(mapDoc(doc)));
+
   return teachers.map(t => {
+    const paymentType = t.payment_type || 'session';
+    const teacherRate = Number(t.rate_per_session) || 0;
     let total_attendance_days = 0;
     let total_sessions = 0;
     let unpaid_attendance = 0;
     let unpaid_adjustments = 0;
+    let unpaid_slots = 0;
     let paid_attendance = 0;
     let paid_adjustments = 0;
+    let paid_slots = 0;
     let earnings_today = 0;
     let earnings_month = 0;
     let earnings_year = 0;
 
+    const teacherSlotDates = new Set();
+    slots.forEach(slot => {
+      if (slot.teacher_id === t.id) {
+        teacherSlotDates.add(slot.date);
+      }
+    });
+
     attLogs.forEach(log => {
       if (log.teacher_id === t.id) {
         total_attendance_days += 1;
-        total_sessions += Number(log.sessions_count) || 0;
         
-        const earnings = Number(log.earnings) || 0;
-        if (log.payment_status === 'unpaid') {
-          unpaid_attendance += earnings;
-        } else if (log.payment_status === 'paid') {
-          paid_attendance += earnings;
-        }
+        if (!teacherSlotDates.has(log.date) && !payroll.isUnapprovedFlagged(log)) {
+          total_sessions += Number(log.sessions_count) || 0;
+          const earnings = payroll.getEffectiveAttendanceEarnings(log, teacherRate, paymentType);
+          if (log.payment_status === 'unpaid') {
+            unpaid_attendance = payroll.roundCurrency(unpaid_attendance + earnings);
+          } else if (log.payment_status === 'paid') {
+            paid_attendance = payroll.roundCurrency(paid_attendance + earnings);
+          }
 
-        if (log.date === todayStr) {
-          earnings_today += earnings;
-        }
-        if (log.date.startsWith(todayMonth)) {
-          earnings_month += earnings;
-        }
-        if (log.date.startsWith(todayYear)) {
-          earnings_year += earnings;
+          if (log.date === todayStr) earnings_today = payroll.roundCurrency(earnings_today + earnings);
+          if (log.date.startsWith(todayMonth)) earnings_month = payroll.roundCurrency(earnings_month + earnings);
+          if (log.date.startsWith(todayYear)) earnings_year = payroll.roundCurrency(earnings_year + earnings);
         }
       }
     });
 
     adjustments.forEach(adj => {
       if (adj.teacher_id === t.id) {
-        const amount = Number(adj.amount) || 0;
+        const amount = payroll.roundCurrency(adj.amount || 0);
         if (adj.payment_status === 'unpaid') {
-          unpaid_adjustments += amount;
+          unpaid_adjustments = payroll.roundCurrency(unpaid_adjustments + amount);
         } else if (adj.payment_status === 'paid') {
-          paid_adjustments += amount;
+          paid_adjustments = payroll.roundCurrency(paid_adjustments + amount);
         }
 
-        if (adj.date === todayStr) {
-          earnings_today += amount;
-        }
-        if (adj.date.startsWith(todayMonth)) {
-          earnings_month += amount;
-        }
-        if (adj.date.startsWith(todayYear)) {
-          earnings_year += amount;
-        }
+        if (adj.date === todayStr) earnings_today = payroll.roundCurrency(earnings_today + amount);
+        if (adj.date.startsWith(todayMonth)) earnings_month = payroll.roundCurrency(earnings_month + amount);
+        if (adj.date.startsWith(todayYear)) earnings_year = payroll.roundCurrency(earnings_year + amount);
       }
     });
 
-    const unpaidNet = unpaid_attendance + unpaid_adjustments;
-    const paidNet = paid_attendance + paid_adjustments;
+    slots.forEach(slot => {
+      if (slot.teacher_id === t.id) {
+        const price = payroll.getEffectiveSlotPrice(slot, teacherRate, paymentType);
+        total_sessions += 1;
+
+        if (slot.payment_status === 'unpaid') {
+          unpaid_slots = payroll.roundCurrency(unpaid_slots + price);
+        } else if (slot.payment_status === 'paid') {
+          paid_slots = payroll.roundCurrency(paid_slots + price);
+        }
+
+        if (slot.date === todayStr) earnings_today = payroll.roundCurrency(earnings_today + price);
+        if (slot.date.startsWith(todayMonth)) earnings_month = payroll.roundCurrency(earnings_month + price);
+        if (slot.date.startsWith(todayYear)) earnings_year = payroll.roundCurrency(earnings_year + price);
+      }
+    });
+
+    const unpaidNet = payroll.roundCurrency(unpaid_attendance + unpaid_adjustments + unpaid_slots);
+    const paidNet = payroll.roundCurrency(paid_attendance + paid_adjustments + paid_slots);
 
     return {
       id: t.id,
       username: t.username,
       name: t.name,
       phone: t.phone,
-      rate_per_session: t.rate_per_session,
-      payment_type: t.payment_type,
+      rate_per_session: teacherRate,
+      payment_type: paymentType,
       last_received_payment: t.last_received_payment,
       total_attendance_days,
       total_sessions,
@@ -827,6 +1026,7 @@ module.exports = {
   getAllTeachers,
   createAttendance,
   updateAttendance,
+  approveAttendanceFlag,
   getActiveAttendance,
   getAttendanceById,
   getAttendanceLogs,

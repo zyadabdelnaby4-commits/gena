@@ -3,6 +3,8 @@ const router = express.Router();
 const bcrypt = require('bcryptjs');
 const crypto = require('crypto');
 const db = require('../db');
+const config = require('../config');
+const payroll = require('../payroll');
 const { requireRole, JWT_SECRET } = require('../middleware/auth');
 
 // Protect all routes with admin-only middleware
@@ -47,8 +49,14 @@ router.get('/teachers', async (req, res) => {
 router.post('/teachers', async (req, res) => {
   const { username, password, name, phone, rate_per_session, payment_type } = req.body;
 
-  if (!username || !password || !name || rate_per_session === undefined || !payment_type) {
+  if (!username || !password || !name || !payment_type) {
     return res.status(400).json({ success: false, message: 'Please fill in all required fields.' });
+  }
+  if (!['session', 'monthly'].includes(payment_type)) {
+    return res.status(400).json({ success: false, message: 'Invalid payout type.' });
+  }
+  if (payment_type === 'session' && (rate_per_session === undefined || rate_per_session === '' || Number(rate_per_session) < 0)) {
+    return res.status(400).json({ success: false, message: 'Valid rate per session is required for Per Session teachers.' });
   }
 
   try {
@@ -58,13 +66,14 @@ router.post('/teachers', async (req, res) => {
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
+    const effectiveRate = payment_type === 'monthly' ? 0 : payroll.roundCurrency(rate_per_session || 0);
     const result = await db.createUser({
       username,
       password: hashedPassword,
       role: 'teacher',
       name,
       phone: phone || '',
-      rate_per_session: Number(rate_per_session),
+      rate_per_session: effectiveRate,
       payment_type
     });
 
@@ -80,8 +89,14 @@ router.put('/teachers/:id', async (req, res) => {
   const { id } = req.params;
   const { name, phone, rate_per_session, payment_type, password } = req.body;
 
-  if (!name || rate_per_session === undefined || !payment_type) {
+  if (!name || !payment_type) {
     return res.status(400).json({ success: false, message: 'Please fill in all required fields.' });
+  }
+  if (!['session', 'monthly'].includes(payment_type)) {
+    return res.status(400).json({ success: false, message: 'Invalid payout type.' });
+  }
+  if (payment_type === 'session' && (rate_per_session === undefined || rate_per_session === '' || Number(rate_per_session) < 0)) {
+    return res.status(400).json({ success: false, message: 'Valid rate per session is required for Per Session teachers.' });
   }
 
   try {
@@ -90,10 +105,11 @@ router.put('/teachers/:id', async (req, res) => {
       return res.status(404).json({ success: false, message: 'Teacher not found.' });
     }
 
+    const effectiveRate = payment_type === 'monthly' ? 0 : payroll.roundCurrency(rate_per_session || 0);
     const updates = {
       name,
       phone: phone || '',
-      rate_per_session: Number(rate_per_session),
+      rate_per_session: effectiveRate,
       payment_type
     };
 
@@ -169,7 +185,7 @@ router.post('/teachers/:id/adjustments', async (req, res) => {
       payment_status: 'unpaid'
     });
 
-    res.json({ success: true, message: `Successfully added ${type} of ₱${amt.toFixed(2)}.` });
+    res.json({ success: true, message: `Successfully added ${type} of ${payroll.formatCurrency(amt)}.` });
   } catch (error) {
     console.error('Add adjustment error:', error);
     res.status(500).json({ success: false, message: 'Error logging financial adjustment.' });
@@ -227,6 +243,30 @@ router.get('/attendance', async (req, res) => {
   }
 });
 
+// POST /api/admin/attendance/:id/approve - approve a flagged attendance record
+router.post('/attendance/:id/approve', async (req, res) => {
+  const { id } = req.params;
+  try {
+    const record = await db.getAttendanceById(id);
+    if (!record) {
+      return res.status(404).json({ success: false, message: 'Attendance record not found.' });
+    }
+
+    const teacher = await db.getUserById(record.teacher_id);
+    const paymentType = teacher ? teacher.payment_type : 'session';
+    const rate = teacher ? Number(teacher.rate_per_session) || 0 : 0;
+    const computedEarnings = payroll.calculateSessionEarnings(record.sessions_count || 0, rate, paymentType);
+
+    await db.approveAttendanceFlag(id);
+    await db.updateAttendance(id, { earnings: computedEarnings });
+
+    res.json({ success: true, message: 'Flagged session approved successfully.' });
+  } catch (error) {
+    console.error('Approve attendance flag error:', error);
+    res.status(500).json({ success: false, message: 'Server error approving flagged session.' });
+  }
+});
+
 // POST /api/admin/attendance/:id/pay - pay a single attendance record
 router.post('/attendance/:id/pay', async (req, res) => {
   const { id } = req.params;
@@ -235,6 +275,15 @@ router.post('/attendance/:id/pay', async (req, res) => {
     const record = await db.getAttendanceById(id);
     if (!record) {
       return res.status(404).json({ success: false, message: 'Attendance record not found.' });
+    }
+
+    if (payroll.isUnapprovedFlagged(record)) {
+      return res.status(400).json({ success: false, message: 'Cannot pay a flagged session until an admin approves it.' });
+    }
+
+    const teacher = await db.getUserById(record.teacher_id);
+    if (teacher && teacher.payment_type === 'monthly') {
+      return res.status(400).json({ success: false, message: 'Monthly-paid teachers do not use per-session payouts.' });
     }
 
     await db.payAttendance(id, payDate);
@@ -261,19 +310,41 @@ router.post('/teachers/:id/pay-all', async (req, res) => {
       return res.status(404).json({ success: false, message: 'Teacher not found.' });
     }
 
+    if (teacher.payment_type === 'monthly') {
+      return res.status(400).json({
+        success: false,
+        message: 'Monthly-paid teachers do not accrue per-session earnings or use per-session settlement.'
+      });
+    }
+
     // Retrieve unpaid logs and adjustments to sum totals for response
     const logs = await db.getAttendanceLogs({ teacher_id: id, payment_status: 'unpaid' });
     const adjustments = await db.getAdjustmentsByTeacher(id);
     const unpaidAdjustments = adjustments.filter(a => a.payment_status === 'unpaid');
+    const allSlots = await db.getAllTimeSlots({ teacher_id: id, payment_status: 'unpaid', status: 'booked' });
 
-    const attendanceTotal = logs.reduce((acc, log) => acc + (Number(log.earnings) || 0), 0);
-    const adjustmentsTotal = unpaidAdjustments.reduce((acc, adj) => acc + (Number(adj.amount) || 0), 0);
-    const finalAmount = attendanceTotal + adjustmentsTotal;
+    // Dates that have unpaid manual time slots
+    const slotDates = new Set(allSlots.map(s => s.date));
 
-    // Settle attendance & adjustments
+    // Only count eligible (non-flagged or admin-approved) attendance earnings for dates without manual slots
+    const attendanceTotal = payroll.sumCurrency(
+      logs.map(log => {
+        if (slotDates.has(log.date) || payroll.isUnapprovedFlagged(log)) return 0;
+        return payroll.getEffectiveAttendanceEarnings(log, teacher.rate_per_session, teacher.payment_type);
+      })
+    );
+
+    const adjustmentsTotal = payroll.sumCurrency(unpaidAdjustments.map(adj => adj.amount || 0));
+    const slotsTotal = payroll.sumCurrency(
+      allSlots.map(s => payroll.getEffectiveSlotPrice(s, teacher.rate_per_session, teacher.payment_type))
+    );
+    const finalAmount = payroll.roundCurrency(attendanceTotal + adjustmentsTotal + slotsTotal);
+
+    // Settle eligible attendance, adjustments & time slots
     const attRes = await db.payAllTeacherAttendance(id, payDate);
     const adjRes = await db.payAllTeacherAdjustments(id, payDate);
-    const totalChanges = attRes.changes + adjRes.changes;
+    const slotRes = await db.payAllTeacherTimeSlots(id, payDate);
+    const totalChanges = attRes.changes + adjRes.changes + slotRes.changes;
 
     if (totalChanges > 0) {
       await db.updateUser(id, {
@@ -283,7 +354,7 @@ router.post('/teachers/:id/pay-all', async (req, res) => {
 
     res.json({ 
       success: true, 
-      message: `Cleared payouts for ${attRes.changes} sessions and ${adjRes.changes} adjustments. Total: ₱${finalAmount.toFixed(2)}`,
+      message: `Cleared payouts for ${attRes.changes} attendance, ${adjRes.changes} adjustments, and ${slotRes.changes} session(s). Total: ${payroll.formatCurrency(finalAmount)}`,
       recordsCleared: totalChanges,
       amountPaid: finalAmount
     });
@@ -367,12 +438,13 @@ router.post('/time-slots', async (req, res) => {
     if (!teacher || teacher.role !== 'teacher') {
       return res.status(404).json({ success: false, message: 'Teacher not found.' });
     }
+    const effectivePrice = teacher.payment_type === 'monthly' ? 0 : payroll.roundCurrency(priceNum);
     const result = await db.createTimeSlot({
       teacher_id,
       date,
       start_time,
       end_time: end_time || null,
-      price: priceNum,
+      price: effectivePrice,
       status: 'booked',
       notes: notes || ''
     });
@@ -429,6 +501,14 @@ router.post('/time-slots/:id/pay', async (req, res) => {
   const { id } = req.params;
   const payDate = new Date().toISOString();
   try {
+    const all = await db.getAllTimeSlots();
+    const slot = all.find(s => s.id === id);
+    if (!slot) {
+      return res.status(404).json({ success: false, message: 'Time slot not found.' });
+    }
+    if (slot.payment_type === 'monthly') {
+      return res.status(400).json({ success: false, message: 'Monthly-paid teachers do not use per-session payouts.' });
+    }
     await db.payTimeSlot(id, payDate);
     res.json({ success: true, message: 'Time slot payment recorded.' });
   } catch (error) {
@@ -445,6 +525,9 @@ router.post('/teachers/:id/pay-all-slots', async (req, res) => {
     const teacher = await db.getUserById(id);
     if (!teacher || teacher.role !== 'teacher') {
       return res.status(404).json({ success: false, message: 'Teacher not found.' });
+    }
+    if (teacher.payment_type === 'monthly') {
+      return res.status(400).json({ success: false, message: 'Monthly-paid teachers do not use per-session payouts.' });
     }
     const result = await db.payAllTeacherTimeSlots(id, payDate);
     res.json({

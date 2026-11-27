@@ -6,7 +6,9 @@
   "type": "commonjs",
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "test": "node --test tests/*.test.js",
+    "migrate": "node scripts/migrate-schema.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

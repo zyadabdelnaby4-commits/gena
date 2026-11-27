@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const crypto = require('crypto');
 const db = require('../db');
+const payroll = require('../payroll');
 const { requireRole, JWT_SECRET } = require('../middleware/auth');
 
 // Protect all routes with teacher-only middleware
@@ -288,9 +289,15 @@ router.post('/check-out', async (req, res) => {
       }
     }
 
-    // Get rates
+    // Get rates and enforce payout model (monthly teachers do not accrue per-session earnings)
     const teacherProfile = await db.getUserById(teacherId);
-    let calculatedEarnings = sessionsNum * (teacherProfile.rate_per_session || 0);
+    const calculatedEarnings = isFakeGps
+      ? 0
+      : payroll.calculateSessionEarnings(
+          sessionsNum,
+          teacherProfile.rate_per_session,
+          teacherProfile.payment_type
+        );
 
     if (isFakeGps) {
       const reasonsJoined = fakeGpsDetails.join(' | ');
@@ -316,7 +323,9 @@ router.post('/check-out', async (req, res) => {
       earnings: calculatedEarnings,
       status: 'completed',
       is_fake_gps: isFakeGps,
-      fake_gps_details: isFakeGps ? fakeGpsDetails.join(' | ') : null
+      fake_gps_details: isFakeGps ? fakeGpsDetails.join(' | ') : null,
+      flag_approved: false,
+      flag_approved_at: null
     });
 
     res.json({
@@ -365,50 +374,56 @@ router.get('/time-slots', async (req, res) => {
   }
 });
 
-// POST /api/teacher/time-slots - Add a manual booked time slot
+// POST /api/teacher/time-slots - Add a manual booked time slot (price enforced from admin-set rate)
 router.post('/time-slots', async (req, res) => {
   const teacherId = req.user.id;
-  const { date, start_time, end_time, price, notes } = req.body;
+  const { date, start_time, end_time, notes } = req.body;
 
-  if (!date || !start_time || price === undefined) {
-    return res.status(400).json({ success: false, message: 'Date, start time, and price are required.' });
-  }
-
-  const priceNum = Number(price);
-  if (isNaN(priceNum) || priceNum < 0) {
-    return res.status(400).json({ success: false, message: 'Price must be a non-negative number.' });
+  if (!date || !start_time) {
+    return res.status(400).json({ success: false, message: 'Date and start time are required.' });
   }
 
   try {
+    const teacherProfile = await db.getUserById(teacherId);
+    if (!teacherProfile) {
+      return res.status(404).json({ success: false, message: 'Teacher profile not found.' });
+    }
+
+    // Enforce server-side rate: ignore any client-supplied price.
+    // Monthly-paid teachers do not accrue per-session earnings.
+    const enforcedPrice = teacherProfile.payment_type === 'monthly'
+      ? 0
+      : payroll.roundCurrency(teacherProfile.rate_per_session || 0);
+
     const result = await db.createTimeSlot({
       teacher_id: teacherId,
       date,
       start_time,
       end_time: end_time || null,
-      price: priceNum,
+      price: enforcedPrice,
       status: 'booked',
       notes: notes || ''
     });
-    res.json({ success: true, message: 'Time slot booked successfully.', slotId: result.id });
+    res.json({
+      success: true,
+      message: 'Time slot booked successfully.',
+      slotId: result.id,
+      price: enforcedPrice
+    });
   } catch (error) {
     console.error('Create time slot error:', error);
     res.status(500).json({ success: false, message: 'Server error creating time slot.' });
   }
 });
 
-// PUT /api/teacher/time-slots/:id - Edit a time slot
+// PUT /api/teacher/time-slots/:id - Edit a time slot (cannot override admin rate)
 router.put('/time-slots/:id', async (req, res) => {
   const teacherId = req.user.id;
   const { id } = req.params;
-  const { date, start_time, end_time, price, status, notes } = req.body;
+  const { start_time, end_time, status, notes } = req.body;
 
-  if (!start_time || price === undefined) {
-    return res.status(400).json({ success: false, message: 'Start time and price are required.' });
-  }
-
-  const priceNum = Number(price);
-  if (isNaN(priceNum) || priceNum < 0) {
-    return res.status(400).json({ success: false, message: 'Price must be a non-negative number.' });
+  if (!start_time) {
+    return res.status(400).json({ success: false, message: 'Start time is required.' });
   }
 
   try {
@@ -418,10 +433,15 @@ router.put('/time-slots/:id', async (req, res) => {
       return res.status(404).json({ success: false, message: 'Time slot not found.' });
     }
 
+    const teacherProfile = await db.getUserById(teacherId);
+    const enforcedPrice = teacherProfile && teacherProfile.payment_type === 'monthly'
+      ? 0
+      : payroll.roundCurrency(teacherProfile ? teacherProfile.rate_per_session : existing.price);
+
     await db.updateTimeSlot(id, {
       start_time,
       end_time: end_time || null,
-      price: priceNum,
+      price: existing.payment_status === 'paid' ? existing.price : enforcedPrice,
       status: status || 'booked',
       notes: notes || ''
     });

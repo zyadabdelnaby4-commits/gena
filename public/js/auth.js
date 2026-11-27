@@ -1,5 +1,54 @@
 // Shared Authentication and Utility Helpers
 const Auth = {
+  config: {
+    currencySymbol: '₱',
+    currencyCode: 'PHP',
+    timezone: 'Asia/Manila',
+    payoutTypes: { session: 'Per Session', monthly: 'Monthly' }
+  },
+  _configLoaded: false,
+
+  async loadConfig() {
+    if (this._configLoaded) return this.config;
+    try {
+      const res = await fetch('/api/config');
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success) {
+          this.config = {
+            currencySymbol: data.currencySymbol || '₱',
+            currencyCode: data.currencyCode || 'PHP',
+            timezone: data.timezone || 'Asia/Manila',
+            payoutTypes: data.payoutTypes || { session: 'Per Session', monthly: 'Monthly' }
+          };
+          this._configLoaded = true;
+        }
+      }
+    } catch (e) {
+      console.warn('Could not load /api/config, using defaults.', e);
+    }
+    this.applyCurrencySymbolsToDom();
+    return this.config;
+  },
+
+  applyCurrencySymbolsToDom() {
+    document.querySelectorAll('[data-currency-symbol]').forEach(el => {
+      el.textContent = this.config.currencySymbol;
+    });
+  },
+
+  formatCurrency(amount) {
+    const num = Number(amount);
+    const safe = Number.isFinite(num) ? Math.round((num + Number.EPSILON) * 100) / 100 : 0;
+    return `${this.config.currencySymbol}${safe.toFixed(2)}`;
+  },
+
+  formatPaymentType(paymentType) {
+    return paymentType === 'monthly'
+      ? (this.config.payoutTypes?.monthly || 'Monthly')
+      : (this.config.payoutTypes?.session || 'Per Session');
+  },
+
   // Dynamic Toast Notifications
   showToast(message, type = 'info') {
     let container = document.querySelector('.toast-container');
