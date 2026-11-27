@@ -5,24 +5,25 @@ const crypto = require('crypto');
 const db = require('../db');
 const config = require('../config');
 const payroll = require('../payroll');
+const timeUtils = require('../timeUtils');
 const { requireRole, JWT_SECRET } = require('../middleware/auth');
 
 // Protect all routes with admin-only middleware
 router.use(requireRole('admin'));
 
-const getTodayDateString = () => {
-  const d = new Date();
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+const getCenterTodayDateString = async () => {
+  const settings = await db.getSettings();
+  return {
+    todayStr: timeUtils.getDateStringInTimezone(new Date(), settings.center_timezone),
+    settings
+  };
 };
 
 // GET /api/admin/dashboard - stats & charts & live presence
 router.get('/dashboard', async (req, res) => {
   try {
-    const todayStr = getTodayDateString();
-    const statsData = await db.getAdminDashboardStats(todayStr);
+    const { todayStr, settings } = await getCenterTodayDateString();
+    const statsData = await db.getAdminDashboardStats(todayStr, settings.center_timezone);
     res.json({
       success: true,
       ...statsData
@@ -36,7 +37,7 @@ router.get('/dashboard', async (req, res) => {
 // GET /api/admin/teachers - list all teachers with stats & adjustment calculations
 router.get('/teachers', async (req, res) => {
   try {
-    const todayStr = getTodayDateString();
+    const { todayStr } = await getCenterTodayDateString();
     const processedTeachers = await db.getTeachersListWithStats(todayStr);
     res.json({ success: true, teachers: processedTeachers });
   } catch (error) {
@@ -173,12 +174,12 @@ router.post('/teachers/:id/adjustments', async (req, res) => {
 
   // Real value is positive for bonus, negative for advance
   const adjustmentValue = type === 'bonus' ? amt : -amt;
-  const dateStr = getTodayDateString();
 
   try {
+    const { todayStr } = await getCenterTodayDateString();
     await db.createAdjustment({
       teacher_id: id,
-      date: dateStr,
+      date: todayStr,
       amount: adjustmentValue,
       type,
       description: description || '',
@@ -206,19 +207,28 @@ router.get('/settings', async (req, res) => {
   }
 });
 
-// POST /api/admin/settings - update geofence location
+// POST /api/admin/settings - update geofence location and center timezone
 router.post('/settings', async (req, res) => {
-  const { center_lat, center_lon, center_radius } = req.body;
+  const { center_lat, center_lon, center_radius, center_timezone } = req.body;
   if (center_lat === undefined || center_lon === undefined || center_radius === undefined) {
     return res.status(400).json({ success: false, message: 'All coordinates and radius are required.' });
   }
+  if (center_timezone !== undefined && !timeUtils.isValidTimezone(center_timezone)) {
+    return res.status(400).json({ success: false, message: 'Invalid IANA timezone identifier.' });
+  }
 
   try {
-    await db.updateSetting('center_lat', String(center_lat));
-    await db.updateSetting('center_lon', String(center_lon));
-    await db.updateSetting('center_radius', String(center_radius));
+    const ops = [
+      db.updateSetting('center_lat', String(center_lat)),
+      db.updateSetting('center_lon', String(center_lon)),
+      db.updateSetting('center_radius', String(center_radius))
+    ];
+    if (center_timezone) {
+      ops.push(db.updateSetting('center_timezone', String(center_timezone)));
+    }
+    await Promise.all(ops);
 
-    res.json({ success: true, message: 'Center location and radius updated successfully.' });
+    res.json({ success: true, message: 'Center location, radius, and timezone updated successfully.' });
   } catch (error) {
     console.error('Update settings error:', error);
     res.status(500).json({ success: false, message: 'Server error updating settings.' });
@@ -367,8 +377,7 @@ router.post('/teachers/:id/pay-all', async (req, res) => {
 // GET /api/admin/qr-token - Generate dynamic daily QR token
 router.get('/qr-token', async (req, res) => {
   try {
-    const settings = await db.getSettings();
-    const todayStr = getTodayDateString();
+    const { todayStr, settings } = await getCenterTodayDateString();
     
     // Hash based on coordinates, date, and secret
     const token = crypto.createHash('md5')
@@ -544,22 +553,23 @@ router.post('/teachers/:id/pay-all-slots', async (req, res) => {
 // GET /api/admin/reports/csv - Export CSV report
 router.get('/reports/csv', async (req, res) => {
   try {
-    const logs = await db.getAttendanceLogs();
+    const [logs, settings] = await Promise.all([db.getAttendanceLogs(), db.getSettings()]);
+    const tz = settings.center_timezone || config.DEFAULT_TIMEZONE;
 
     // Build CSV content
-    let csv = 'Date,Teacher Name,Phone,Check In,Check Out,Sessions,Earnings,Spoof Flagged,Payment Status,Payment Date\n';
+    let csv = `Date,Teacher Name,Phone,Check In,Check Out,Sessions,Earnings (${config.CURRENCY_SYMBOL}),Spoof Flagged,Payment Status,Payment Date\n`;
     
     logs.forEach(log => {
       const name = `"${log.teacher_name.replace(/"/g, '""')}"`;
       const date = log.date;
       const phone = log.teacher_phone || '';
-      const checkIn = log.check_in_time || '';
-      const checkOut = log.check_out_time || '';
+      const checkIn = log.check_in_at ? timeUtils.getTimeStringInTimezone(log.check_in_at, tz).slice(0, 5) : (log.check_in_time || '').slice(0, 5);
+      const checkOut = log.check_out_at ? timeUtils.getTimeStringInTimezone(log.check_out_at, tz).slice(0, 5) : (log.check_out_time || '').slice(0, 5);
       const sessions = log.sessions_count || 0;
       const earnings = log.earnings || 0;
-      const spoof = log.is_fake_gps ? 'YES' : 'NO';
+      const spoof = log.is_fake_gps ? (log.flag_approved ? 'APPROVED' : 'YES') : 'NO';
       const payStatus = log.payment_status;
-      const payDate = log.payment_date ? log.payment_date.slice(0, 16).replace('T', ' ') : '';
+      const payDate = log.payment_date ? timeUtils.formatDateTimeInTimezone(log.payment_date, tz) : '';
 
       csv += `${date},${name},${phone},${checkIn},${checkOut},${sessions},${earnings},${spoof},${payStatus},${payDate}\n`;
     });

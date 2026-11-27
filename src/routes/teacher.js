@@ -3,6 +3,8 @@ const router = express.Router();
 const crypto = require('crypto');
 const db = require('../db');
 const payroll = require('../payroll');
+const timeUtils = require('../timeUtils');
+const spoofUtils = require('../spoofUtils');
 const { requireRole, JWT_SECRET } = require('../middleware/auth');
 
 // Protect all routes with teacher-only middleware
@@ -36,27 +38,30 @@ const getTodayDateString = () => {
 router.get('/dashboard', async (req, res) => {
   try {
     const teacherId = req.user.id;
-    const todayStr = getTodayDateString();
 
-    // 1. Get teacher profile
-    const profile = await db.getUserById(teacherId);
+    // 1. Get teacher profile & center settings in parallel
+    const [profile, settings] = await Promise.all([
+      db.getUserById(teacherId),
+      db.getSettings()
+    ]);
+
     if (!profile) {
       return res.status(404).json({ success: false, message: 'Teacher profile not found.' });
     }
 
-    // 2. Fetch center geofence
-    const settings = await db.getSettings();
+    const todayStr = timeUtils.getDateStringInTimezone(new Date(), settings.center_timezone);
     const center = {
       lat: settings.center_lat,
       lon: settings.center_lon,
-      radius: settings.center_radius
+      radius: settings.center_radius,
+      timezone: settings.center_timezone
     };
 
-    // 3 & 4. Fetch aggregated stats
-    const stats = await db.getTeacherStats(teacherId, todayStr);
-
-    // 5. Active attendance check-in
-    const activeCheckin = await db.getActiveAttendance(teacherId);
+    // 3 & 4. Fetch aggregated stats and active check-in in parallel
+    const [stats, activeCheckin] = await Promise.all([
+      db.getTeacherStats(teacherId, todayStr),
+      db.getActiveAttendance(teacherId)
+    ]);
 
     res.json({
       success: true,
@@ -97,7 +102,8 @@ router.post('/check-in', async (req, res) => {
     const distance = calculateDistance(lat, lon, centerLat, centerLon);
 
     if (distance > radiusLimit) {
-      // Log fake GPS attempt
+      const distKmStr = spoofUtils.formatDistanceKm(distance);
+      // Log fake GPS attempt (UTC timestamp, distance in km)
       await db.createFakeGpsLog({
         teacher_id: teacherId,
         timestamp: new Date().toISOString(),
@@ -106,12 +112,12 @@ router.post('/check-in', async (req, res) => {
         user_lon: lon,
         center_lat: centerLat,
         center_lon: centerLon,
-        reason: `Outside center geofence bounds. Distance: ${distance.toFixed(1)}m`
+        reason: `Outside center geofence bounds. Distance: ${distKmStr}`
       });
 
       return res.status(403).json({
         success: false,
-        message: `Check-in denied. You are ${distance.toFixed(1)} meters away from the center.`
+        message: `Check-in denied. You are ${distKmStr} away from the center.`
       });
     }
 
@@ -124,17 +130,20 @@ router.post('/check-in', async (req, res) => {
         user_lon: lon,
         center_lat: centerLat,
         center_lon: centerLon,
-        reason: `Weak GPS accuracy: ${accuracy}m.`
+        reason: `Weak GPS accuracy: ${Math.round(Number(accuracy))}m.`
       });
     }
 
-    const todayStr = getTodayDateString();
-    const timeStr = new Date().toLocaleTimeString('en-US', { hour12: false });
+    const now = new Date();
+    const nowUtcIso = now.toISOString();
+    const todayStr = timeUtils.getDateStringInTimezone(now, settings.center_timezone);
+    const timeStr = timeUtils.getTimeStringInTimezone(now, settings.center_timezone);
 
     await db.createAttendance({
       teacher_id: teacherId,
       date: todayStr,
       check_in_time: timeStr,
+      check_in_at: nowUtcIso,
       check_in_lat: lat,
       check_in_lon: lon,
       status: 'present',
@@ -165,9 +174,11 @@ router.post('/check-in/qr', async (req, res) => {
       return res.status(400).json({ success: false, message: 'You are already checked in.' });
     }
 
-    // 2. Validate token (Match calculated daily token)
+    // 2. Validate token (Match calculated daily token in center timezone)
     const settings = await db.getSettings();
-    const todayStr = getTodayDateString();
+    const now = new Date();
+    const nowUtcIso = now.toISOString();
+    const todayStr = timeUtils.getDateStringInTimezone(now, settings.center_timezone);
 
     const expectedToken = crypto.createHash('md5')
       .update(`${settings.center_lat}_${settings.center_lon}_${todayStr}_${JWT_SECRET}`)
@@ -181,7 +192,7 @@ router.post('/check-in/qr', async (req, res) => {
     }
 
     // 3. Register check-in, setting coordinates to center coordinates as fallback
-    const timeStr = new Date().toLocaleTimeString('en-US', { hour12: false });
+    const timeStr = timeUtils.getTimeStringInTimezone(now, settings.center_timezone);
     const cLat = settings.center_lat;
     const cLon = settings.center_lon;
 
@@ -189,6 +200,7 @@ router.post('/check-in/qr', async (req, res) => {
       teacher_id: teacherId,
       date: todayStr,
       check_in_time: timeStr,
+      check_in_at: nowUtcIso,
       check_in_lat: cLat,
       check_in_lon: cLon,
       status: 'present',
@@ -235,6 +247,7 @@ router.post('/check-out', async (req, res) => {
     const checkoutDistance = calculateDistance(lat, lon, centerLat, centerLon);
 
     if (checkoutDistance > radiusLimit) {
+      const distKmStr = spoofUtils.formatDistanceKm(checkoutDistance);
       await db.createFakeGpsLog({
         teacher_id: teacherId,
         timestamp: new Date().toISOString(),
@@ -243,27 +256,22 @@ router.post('/check-out', async (req, res) => {
         user_lon: lon,
         center_lat: centerLat,
         center_lon: centerLon,
-        reason: `Check-out denied. Distance: ${checkoutDistance.toFixed(1)}m from center.`
+        reason: `Check-out denied. Distance: ${distKmStr} from center.`
       });
 
       return res.status(403).json({
         success: false,
-        message: `Check-out denied. You must check out while at the school/center.`
+        message: `Check-out denied. You are ${distKmStr} away. You must check out while at the school/center.`
       });
     }
 
-    // Anti-cheat checks (velocity & session times)
+    // Anti-cheat checks (velocity & session times) using UTC timestamps
     let isFakeGps = 0;
     let fakeGpsDetails = [];
 
     const now = new Date();
-    const checkinParts = activeRecord.check_in_time.split(':');
-    const checkinDate = new Date(activeRecord.date);
-    checkinDate.setHours(parseInt(checkinParts[0], 10));
-    checkinDate.setMinutes(parseInt(checkinParts[1], 10));
-    checkinDate.setSeconds(parseInt(checkinParts[2], 10));
-
-    const elapsedMs = now.getTime() - checkinDate.getTime();
+    const nowUtcIso = now.toISOString();
+    const elapsedMs = timeUtils.getElapsedMsSinceCheckIn(activeRecord, now);
     const elapsedMinutes = elapsedMs / (1000 * 60);
 
     // Rule A: Fast session submit check
@@ -303,7 +311,7 @@ router.post('/check-out', async (req, res) => {
       const reasonsJoined = fakeGpsDetails.join(' | ');
       await db.createFakeGpsLog({
         teacher_id: teacherId,
-        timestamp: new Date().toISOString(),
+        timestamp: nowUtcIso,
         action_type: 'anti-cheat-flag',
         user_lat: lat,
         user_lon: lon,
@@ -313,10 +321,11 @@ router.post('/check-out', async (req, res) => {
       });
     }
 
-    // Update attendance record
-    const checkoutTimeStr = new Date().toLocaleTimeString('en-US', { hour12: false });
+    // Update attendance record (UTC ISO timestamp + center-timezone display time)
+    const checkoutTimeStr = timeUtils.getTimeStringInTimezone(now, settings.center_timezone);
     await db.updateAttendance(activeRecord.id, {
       check_out_time: checkoutTimeStr,
+      check_out_at: nowUtcIso,
       check_out_lat: lat,
       check_out_lon: lon,
       sessions_count: sessionsNum,

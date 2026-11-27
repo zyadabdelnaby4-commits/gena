@@ -4,6 +4,8 @@ const fs = require('fs');
 const bcrypt = require('bcryptjs');
 const config = require('./config');
 const payroll = require('./payroll');
+const timeUtils = require('./timeUtils');
+const spoofUtils = require('./spoofUtils');
 
 let serviceAccount;
 if (process.env.FIREBASE_SERVICE_ACCOUNT) {
@@ -130,7 +132,7 @@ const deleteUser = async (id) => {
   if (!db) return;
   await db.collection('users').doc(id).delete();
   
-  // Cascade delete attendance, adjustments, fake_gps_logs
+  // Cascade delete attendance, adjustments, time_slots, fake_gps_logs
   const batch = db.batch();
   
   const attSnapshot = await db.collection('attendance').where('teacher_id', '==', id).get();
@@ -138,6 +140,9 @@ const deleteUser = async (id) => {
   
   const adjSnapshot = await db.collection('adjustments').where('teacher_id', '==', id).get();
   adjSnapshot.docs.forEach(doc => batch.delete(doc.ref));
+
+  const slotsSnapshot = await db.collection('time_slots').where('teacher_id', '==', id).get();
+  slotsSnapshot.docs.forEach(doc => batch.delete(doc.ref));
   
   const gpsSnapshot = await db.collection('fake_gps_logs').where('teacher_id', '==', id).get();
   gpsSnapshot.docs.forEach(doc => batch.delete(doc.ref));
@@ -510,27 +515,66 @@ const payAllTeacherAdjustments = async (teacherId, payDate) => {
 // ----------------------------------------------------
 const createFakeGpsLog = async (data) => {
   if (!db) return { id: null };
-  const ref = await db.collection('fake_gps_logs').add({
+  const nowIso = data.timestamp || new Date().toISOString();
+  const normalizedReason = spoofUtils.formatSpoofReasonKm(data.reason || '');
+  const candidate = {
     teacher_id: data.teacher_id,
-    timestamp: data.timestamp || new Date().toISOString(),
+    timestamp: nowIso,
     action_type: data.action_type,
     user_lat: data.user_lat !== null && data.user_lat !== undefined ? Number(data.user_lat) : null,
     user_lon: data.user_lon !== null && data.user_lon !== undefined ? Number(data.user_lon) : null,
     center_lat: data.center_lat !== null && data.center_lat !== undefined ? Number(data.center_lat) : null,
     center_lon: data.center_lon !== null && data.center_lon !== undefined ? Number(data.center_lon) : null,
-    reason: data.reason || ''
+    reason: normalizedReason
+  };
+
+  // Dedupe repeated identical attempts within 15 seconds on write
+  const windowMs = 15 * 1000;
+  const candidateKey = spoofUtils.getSpoofGroupKey(candidate);
+  const candidateMs = new Date(nowIso).getTime();
+  const existingSnap = await db.collection('fake_gps_logs')
+    .where('teacher_id', '==', data.teacher_id)
+    .get();
+
+  let matchedDoc = null;
+  existingSnap.forEach(doc => {
+    const d = doc.data();
+    if (spoofUtils.getSpoofGroupKey(d) !== candidateKey) return;
+    const prevMs = new Date(d.last_timestamp || d.timestamp || 0).getTime();
+    if (Math.abs(candidateMs - prevMs) <= windowMs) {
+      matchedDoc = doc;
+    }
+  });
+
+  if (matchedDoc) {
+    const prevCount = Number(matchedDoc.data().attempt_count) || 1;
+    await matchedDoc.ref.update({
+      last_timestamp: nowIso,
+      timestamp: nowIso,
+      attempt_count: prevCount + 1
+    });
+    return { id: matchedDoc.id, deduped: true };
+  }
+
+  const ref = await db.collection('fake_gps_logs').add({
+    ...candidate,
+    attempt_count: 1,
+    first_timestamp: nowIso,
+    last_timestamp: nowIso
   });
   return { id: ref.id };
 };
 
 const getFakeGpsLogs = async () => {
   if (!db) return [];
-  const snapshot = await db.collection('fake_gps_logs').get();
+  const [snapshot, usersSnapshot] = await Promise.all([
+    db.collection('fake_gps_logs').get(),
+    db.collection('users').get()
+  ]);
+
   let logs = [];
   snapshot.forEach(doc => logs.push(mapDoc(doc)));
   
-  // Fetch users to join teacher details
-  const usersSnapshot = await db.collection('users').get();
   const usersMap = {};
   usersSnapshot.forEach(doc => {
     usersMap[doc.id] = doc.data();
@@ -542,9 +586,7 @@ const getFakeGpsLogs = async () => {
     teacher_phone: usersMap[log.teacher_id]?.phone || ''
   }));
   
-  // Sort by timestamp DESC
-  logs.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
-  return logs;
+  return spoofUtils.groupDuplicateSpoofLogs(logs, 15);
 };
 
 // ----------------------------------------------------
@@ -661,7 +703,7 @@ const getTeacherStats = async (teacherId, todayStr) => {
   };
 };
 
-const getAdminDashboardStats = async (todayStr) => {
+const getAdminDashboardStats = async (todayStr, centerTimezone = config.DEFAULT_TIMEZONE) => {
   if (!db) return {
     stats: { presentToday: 0, sessionsToday: 0, earningsToday: 0, earningsMonth: 0, earningsYear: 0 },
     charts: { topTeachers: [], trend: [] },
@@ -814,10 +856,10 @@ const getAdminDashboardStats = async (todayStr) => {
     .slice(0, 6);
 
   const last7DaysTrend = [];
+  const nowMs = Date.now();
   for (let i = 6; i >= 0; i--) {
-    const d = new Date();
-    d.setDate(d.getDate() - i);
-    const dateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    const d = new Date(nowMs - i * 24 * 60 * 60 * 1000);
+    const dateStr = timeUtils.getDateStringInTimezone(d, centerTimezone);
     const count = attLogs.filter(l => l.date === dateStr).length;
     last7DaysTrend.push({
       date: dateStr.slice(5),
@@ -977,6 +1019,12 @@ const initDB = async () => {
       console.log("Seeded default settings in Firestore.");
     }
 
+    const centerTz = await getSetting('center_timezone');
+    if (!centerTz) {
+      await updateSetting('center_timezone', config.DEFAULT_TIMEZONE);
+      console.log(`Seeded default center_timezone (${config.DEFAULT_TIMEZONE}) in Firestore.`);
+    }
+
     const adminUser = await getUserByUsername('admin');
     if (!adminUser) {
       const hashedAdminPassword = await bcrypt.hash('admin123', 10);
@@ -992,19 +1040,21 @@ const initDB = async () => {
       console.log("Seeded default admin in Firestore.");
     }
 
-    const testTeacher = await getUserByUsername('teacher1');
-    if (!testTeacher) {
-      const hashedTeacherPassword = await bcrypt.hash('teacher123', 10);
-      await createUser({
-        username: 'teacher1',
-        password: hashedTeacherPassword,
-        role: 'teacher',
-        name: 'John Doe',
-        phone: '01234567890',
-        rate_per_session: 150.00,
-        payment_type: 'session'
-      });
-      console.log("Seeded default test teacher in Firestore.");
+    if (process.env.SEED_DEMO_DATA === 'true') {
+      const testTeacher = await getUserByUsername('teacher1');
+      if (!testTeacher) {
+        const hashedTeacherPassword = await bcrypt.hash('teacher123', 10);
+        await createUser({
+          username: 'teacher1',
+          password: hashedTeacherPassword,
+          role: 'teacher',
+          name: 'John Doe',
+          phone: '01234567890',
+          rate_per_session: 150.00,
+          payment_type: 'session'
+        });
+        console.log("Seeded default test teacher in Firestore.");
+      }
     }
 
     console.log("Database initialized successfully!");
